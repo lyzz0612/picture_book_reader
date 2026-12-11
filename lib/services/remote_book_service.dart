@@ -19,6 +19,18 @@ class BookPackageException implements Exception {
   String toString() => message;
 }
 
+/// 下载取消令牌：后台静默下载被用户手动操作抢占时使用
+class DownloadCancelToken {
+  bool _cancelled = false;
+  bool get isCancelled => _cancelled;
+  void cancel() => _cancelled = true;
+}
+
+class DownloadCancelledException implements Exception {
+  @override
+  String toString() => '下载已取消';
+}
+
 /// 远端书库：拉 R2 索引、按需下载、解压、解析、落盘
 ///
 /// 支持两种包：
@@ -142,6 +154,7 @@ class RemoteBookService {
   Future<void> download(
     BookIndexEntry entry, {
     void Function(int received, int total)? onProgress,
+    DownloadCancelToken? cancelToken,
   }) async {
     final dir = await _bookDir(entry.id);
     if (await dir.exists()) {
@@ -151,9 +164,14 @@ class RemoteBookService {
 
     try {
       if (entry.mode == BookMode.pictureBook && entry.zipUrl != null) {
-        await _downloadStorybloomPackage(entry, dir, onProgress);
+        await _downloadStorybloomPackage(
+          entry,
+          dir,
+          onProgress,
+          cancelToken,
+        );
       } else if (entry.bookUrl != null) {
-        await _downloadBookJson(entry, dir, onProgress);
+        await _downloadBookJson(entry, dir, onProgress, cancelToken);
       } else {
         throw BookPackageException('这本书没有可用的下载地址');
       }
@@ -191,8 +209,13 @@ class RemoteBookService {
     BookIndexEntry entry,
     Directory dir,
     void Function(int, int)? onProgress,
+    DownloadCancelToken? cancelToken,
   ) async {
-    final bytes = await _downloadBytes(entry.bookUrl!, onProgress: onProgress);
+    final bytes = await _downloadBytes(
+      entry.bookUrl!,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
     final json = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
     json['id'] = entry.id;
     final title = json['title'];
@@ -200,7 +223,7 @@ class RemoteBookService {
       json['title'] = entry.title;
     }
 
-    await _localizeAssets(json, dir);
+    await _localizeAssets(json, dir, cancelToken);
 
     await File('${dir.path}/$_metaFileName')
         .writeAsString(const JsonEncoder.withIndent('  ').convert(json));
@@ -210,6 +233,7 @@ class RemoteBookService {
   Future<void> _localizeAssets(
     Map<String, dynamic> json,
     Directory dir,
+    DownloadCancelToken? cancelToken,
   ) async {
     Future<void> localizeKey(Map<String, dynamic> target, String key) async {
       final value = target[key];
@@ -219,7 +243,7 @@ class RemoteBookService {
           value.startsWith('/')) {
         return;
       }
-      final local = await _downloadRelativeAsset(value, dir);
+      final local = await _downloadRelativeAsset(value, dir, cancelToken);
       if (local != null) {
         target[key] = local.path;
       } else {
@@ -238,15 +262,24 @@ class RemoteBookService {
     }
   }
 
-  Future<File?> _downloadRelativeAsset(String relativePath, Directory dir) async {
+  Future<File?> _downloadRelativeAsset(
+    String relativePath,
+    Directory dir,
+    DownloadCancelToken? cancelToken,
+  ) async {
     try {
-      final bytes = await _downloadBytes('$_contentBaseUrl/$relativePath');
+      final bytes = await _downloadBytes(
+        '$_contentBaseUrl/$relativePath',
+        cancelToken: cancelToken,
+      );
       final target = File(
         '${dir.path}/$_imagesDirName/${relativePath.split('/').last}',
       );
       await target.parent.create(recursive: true);
       await target.writeAsBytes(bytes);
       return target;
+    } on DownloadCancelledException {
+      rethrow;
     } catch (err) {
       debugPrint('[Books] 封面下载失败，退回远端地址: $relativePath ($err)');
       return null;
@@ -258,8 +291,13 @@ class RemoteBookService {
     BookIndexEntry entry,
     Directory dir,
     void Function(int, int)? onProgress,
+    DownloadCancelToken? cancelToken,
   ) async {
-    final bytes = await _downloadBytes(entry.zipUrl!, onProgress: onProgress);
+    final bytes = await _downloadBytes(
+      entry.zipUrl!,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
     final expectedSha = entry.sha256;
     if (expectedSha != null && expectedSha.isNotEmpty) {
       final actual = sha256.convert(bytes).toString();
@@ -399,7 +437,11 @@ class RemoteBookService {
   Future<Uint8List> _downloadBytes(
     String url, {
     void Function(int received, int total)? onProgress,
+    DownloadCancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw DownloadCancelledException();
+    }
     final client = http.Client();
     try {
       final response =
@@ -413,6 +455,9 @@ class RemoteBookService {
       final builder = BytesBuilder(copy: false);
       var received = 0;
       await for (final chunk in response.stream) {
+        if (cancelToken?.isCancelled ?? false) {
+          throw DownloadCancelledException();
+        }
         received += chunk.length;
         if (received > AppConstants.maxBookPackageBytes) {
           throw BookPackageException('文件体积超出限制');

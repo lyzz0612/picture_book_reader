@@ -22,15 +22,19 @@ class BookService {
   List<BookIndexEntry>? _remoteCache;
 
   /// 读取书架索引；远端拉取失败时回退到上次缓存与内置书目
-  Future<List<BookIndexEntry>> loadIndex() async {
+  ///
+  /// [refreshRemote] 为 false 时只重新扫描本地，用于下载完成后刷新卡片。
+  Future<List<BookIndexEntry>> loadIndex({bool refreshRemote = true}) async {
     final bundled = await _loadBundledIndex();
     final local = await RemoteBookService.instance.listLocalEntries();
 
-    try {
-      _remoteCache = await RemoteBookService.instance.fetchIndex();
-      debugPrint('[Books] 远端索引 ${_remoteCache!.length} 本');
-    } catch (err) {
-      debugPrint('[Books] 远端索引拉取失败，使用缓存: $err');
+    if (refreshRemote || _remoteCache == null) {
+      try {
+        _remoteCache = await RemoteBookService.instance.fetchIndex();
+        debugPrint('[Books] 远端索引 ${_remoteCache!.length} 本');
+      } catch (err) {
+        debugPrint('[Books] 远端索引拉取失败，使用缓存: $err');
+      }
     }
 
     final merged = <String, BookIndexEntry>{};

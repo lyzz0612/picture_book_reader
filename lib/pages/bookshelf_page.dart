@@ -4,8 +4,8 @@ import 'package:flutter/material.dart';
 import '../core/router.dart';
 import '../models/book.dart';
 import '../models/book_index_entry.dart';
+import '../services/book_download_queue.dart';
 import '../services/book_service.dart';
-import '../services/remote_book_service.dart';
 import '../widgets/book_card.dart';
 
 /// 书架列表页（按模式过滤）
@@ -28,17 +28,35 @@ class _BookshelfPageState extends State<BookshelfPage> {
   @override
   void initState() {
     super.initState();
+    BookDownloadQueue.instance.version.addListener(_onDownloadProgress);
     _load();
   }
 
-  Future<void> _load() async {
+  @override
+  void dispose() {
+    BookDownloadQueue.instance.version.removeListener(_onDownloadProgress);
+    super.dispose();
+  }
+
+  /// 静默下载完成一本，卡片从"云端"变成"可读"
+  void _onDownloadProgress() {
+    if (!mounted) return;
+    _load(refreshRemote: false);
+  }
+
+  Future<void> _load({bool refreshRemote = true}) async {
     try {
-      final all = await BookService.instance.loadIndex();
+      final all = await BookService.instance.loadIndex(
+        refreshRemote: refreshRemote,
+      );
       if (!mounted) return;
       setState(() {
         _entries = all.where((e) => e.mode == widget.mode).toList();
         _error = null;
       });
+      if (refreshRemote) {
+        BookDownloadQueue.instance.seed(_entries!);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());
@@ -228,7 +246,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
     ));
 
     try {
-      await RemoteBookService.instance.download(
+      await BookDownloadQueue.instance.downloadNow(
         entry,
         onProgress: (received, total) {
           if (total > 0) {
@@ -240,7 +258,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
         Navigator.of(context, rootNavigator: true).pop();
         dialogOpen = false;
       }
-      await _load();
+      await _load(refreshRemote: false);
       BookIndexEntry? downloaded;
       for (final e in _entries ?? const <BookIndexEntry>[]) {
         if (e.id == entry.id && e.origin == BookOrigin.local) {
