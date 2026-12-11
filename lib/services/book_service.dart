@@ -1,62 +1,69 @@
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
 import '../models/book.dart';
+import '../models/book_index_entry.dart';
+import 'remote_book_service.dart';
 
-/// 书架索引条目（来自 assets/books/index.json）
-class BookIndexEntry {
-  final String id;
-  final String title;
-  final BookMode mode;
-  final String coverPath; // 相对 assets 的封面路径（空字符串表示无封面，用占位图）
-  final String metaPath; // 相对 assets 的 meta.json 路径
-  final int? estimatedMinutes; // 预计阅读时长（分钟），用于列表项展示
-  final BookCategory? category; // 分类（仅文字版有意义）
-
-  const BookIndexEntry({
-    required this.id,
-    required this.title,
-    required this.mode,
-    required this.coverPath,
-    required this.metaPath,
-    this.estimatedMinutes,
-    this.category,
-  });
-
-  factory BookIndexEntry.fromJson(Map<String, dynamic> json) {
-    return BookIndexEntry(
-      id: json['id'] as String,
-      title: json['title'] as String,
-      mode: BookMode.fromString(json['mode'] as String),
-      coverPath: (json['coverPath'] as String?) ?? '',
-      metaPath: json['metaPath'] as String,
-      estimatedMinutes: json['estimatedMinutes'] as int?,
-      category: (json['category'] as String?) != null
-          ? BookCategory.fromString(json['category'] as String)
-          : null,
-    );
-  }
-}
-
-/// 内置绘本加载服务
+/// 书架加载服务
+///
+/// 三个来源合并成同一个列表：
+/// - 内置：`assets/books/index.json`（离线兜底）
+/// - 远端：R2 上的 `books/index.json`（同 id 覆盖内置，内容更新不必发版）
+/// - 本地：已下载到设备的书（同 id 覆盖远端）
 class BookService {
   BookService._();
   static final BookService instance = BookService._();
 
   static const String _indexPath = 'assets/books/index.json';
 
-  /// 读取书架索引
+  List<BookIndexEntry>? _remoteCache;
+
+  /// 读取书架索引；远端拉取失败时回退到上次缓存与内置书目
   Future<List<BookIndexEntry>> loadIndex() async {
-    final raw = await rootBundle.loadString(_indexPath);
-    final json = jsonDecode(raw) as Map<String, dynamic>;
-    final list = (json['books'] as List)
-        .map((e) => BookIndexEntry.fromJson(e as Map<String, dynamic>))
-        .toList();
-    return list;
+    final bundled = await _loadBundledIndex();
+    final local = await RemoteBookService.instance.listLocalEntries();
+
+    try {
+      _remoteCache = await RemoteBookService.instance.fetchIndex();
+      debugPrint('[Books] 远端索引 ${_remoteCache!.length} 本');
+    } catch (err) {
+      debugPrint('[Books] 远端索引拉取失败，使用缓存: $err');
+    }
+
+    final merged = <String, BookIndexEntry>{};
+    for (final entry in bundled) {
+      merged[entry.id] = entry;
+    }
+    for (final entry in _remoteCache ?? const <BookIndexEntry>[]) {
+      merged[entry.id] = entry;
+    }
+    for (final entry in local) {
+      merged[entry.id] = entry;
+    }
+    return merged.values.toList();
   }
 
-  /// 读取某本绘本完整数据
-  Future<Book> loadBook(String metaPath) async {
-    final raw = await rootBundle.loadString('assets/$metaPath');
+  Future<List<BookIndexEntry>> _loadBundledIndex() async {
+    final raw = await rootBundle.loadString(_indexPath);
+    final json = jsonDecode(raw) as Map<String, dynamic>;
+    return (json['books'] as List)
+        .map((e) => BookIndexEntry.fromBundledJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// 读取一本书的完整内容
+  Future<Book> loadBook(BookIndexEntry entry) async {
+    final raw = switch (entry.origin) {
+      BookOrigin.bundled =>
+        await rootBundle.loadString('assets/${entry.metaPath}'),
+      BookOrigin.local =>
+        await RemoteBookService.instance.loadLocalMetaRaw(entry),
+      BookOrigin.remote =>
+        throw BookPackageException('《${entry.title}》还没有下载到本地'),
+    };
     return Book.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 }

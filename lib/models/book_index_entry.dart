@@ -1,0 +1,153 @@
+import 'book.dart';
+
+/// 书目录条目的来源
+enum BookOrigin {
+  /// 打包在 assets 内的内置书
+  bundled,
+
+  /// 仅存在于 R2 索引、尚未下载到本地
+  remote,
+
+  /// 已下载到本地目录（内置书经 R2 更新后也走这里）
+  local,
+}
+
+/// 书架索引条目
+///
+/// 内置书、R2 索引、本地已下载书统一用这一个结构，书架层不再区分来源。
+class BookIndexEntry {
+  final String id;
+  final String title;
+  final BookMode mode;
+
+  /// 封面路径：assets 相对路径 / http URL / 本地绝对路径
+  final String coverPath;
+  final int? estimatedMinutes;
+  final BookCategory? category;
+  final BookOrigin origin;
+
+  /// 内置书为 assets 相对路径；已下载书为本地绝对路径；远端书为 null
+  final String? metaPath;
+
+  /// 文字版书目的 JSON 地址（R2）
+  final String? bookUrl;
+
+  /// 绘本版书目的 ZIP 地址（storybloom 社交分享包）
+  final String? zipUrl;
+
+  final int? sizeBytes;
+  final String? sha256;
+  final String? updatedAt;
+
+  /// 分享图里是否已经烧进了文字
+  final bool textInImage;
+
+  const BookIndexEntry({
+    required this.id,
+    required this.title,
+    required this.mode,
+    required this.origin,
+    this.coverPath = '',
+    this.estimatedMinutes,
+    this.category,
+    this.metaPath,
+    this.bookUrl,
+    this.zipUrl,
+    this.sizeBytes,
+    this.sha256,
+    this.updatedAt,
+    this.textInImage = true,
+  });
+
+  /// 来自 `assets/books/index.json`
+  factory BookIndexEntry.fromBundledJson(Map<String, dynamic> json) {
+    return BookIndexEntry(
+      id: json['id'] as String,
+      title: json['title'] as String,
+      mode: BookMode.fromString(json['mode'] as String),
+      coverPath: (json['coverPath'] as String?) ?? '',
+      estimatedMinutes: json['estimatedMinutes'] as int?,
+      category: _parseCategory(json['category'] as String?),
+      origin: BookOrigin.bundled,
+      metaPath: json['metaPath'] as String,
+    );
+  }
+
+  /// 来自 R2 的 `books/index.json`，字段缺失时尽量降级而不是整条丢弃
+  ///
+  /// 仓库里的 `assets/books/index.json` 可以直接当作 R2 索引使用：
+  /// 只有 `metaPath` 的条目会按 [contentBaseUrl] 拼成远端地址。
+  static BookIndexEntry? tryFromRemoteJson(
+    Map<String, dynamic> json, {
+    required String contentBaseUrl,
+  }) {
+    final id = json['id'];
+    final title = json['title'];
+    if (id is! String || id.isEmpty || title is! String || title.isEmpty) {
+      return null;
+    }
+    BookMode mode;
+    try {
+      mode = BookMode.fromString((json['mode'] as String?) ?? 'pictureBook');
+    } catch (_) {
+      return null;
+    }
+    final metaPath = json['metaPath'] as String?;
+    final bookUrl = (json['bookUrl'] ?? json['url']) as String? ??
+        (metaPath == null ? null : '$contentBaseUrl/$metaPath');
+    final zipUrl = (json['zipUrl'] ?? json['packageUrl']) as String?;
+    if (bookUrl == null && zipUrl == null) return null;
+
+    return BookIndexEntry(
+      id: id,
+      title: title,
+      mode: mode,
+      origin: BookOrigin.remote,
+      coverPath: (json['coverUrl'] as String?) ??
+          _remoteCoverPath(json['coverPath'] as String?, contentBaseUrl),
+      estimatedMinutes: json['estimatedMinutes'] as int?,
+      category: _parseCategory(json['category'] as String?),
+      bookUrl: bookUrl,
+      zipUrl: zipUrl,
+      sizeBytes: json['sizeBytes'] as int?,
+      sha256: json['sha256'] as String?,
+      updatedAt: json['updatedAt'] as String?,
+      textInImage: (json['textInImage'] as bool?) ?? true,
+    );
+  }
+
+  /// 索引里的相对封面路径在远端要拼成完整 URL 才能显示
+  static String _remoteCoverPath(String? path, String contentBaseUrl) {
+    if (path == null || path.isEmpty) return '';
+    if (path.startsWith('http://') || path.startsWith('https://')) return path;
+    return '$contentBaseUrl/$path';
+  }
+
+  /// 来自本地已下载书的 meta.json
+  factory BookIndexEntry.fromLocalMeta(
+    Map<String, dynamic> json, {
+    required String metaPath,
+    String? updatedAt,
+  }) {
+    return BookIndexEntry(
+      id: json['id'] as String,
+      title: json['title'] as String,
+      mode: BookMode.fromString(json['mode'] as String),
+      coverPath: (json['coverPath'] as String?) ?? '',
+      estimatedMinutes: json['estimatedMinutes'] as int?,
+      category: _parseCategory(json['category'] as String?),
+      origin: BookOrigin.local,
+      metaPath: metaPath,
+      updatedAt: updatedAt,
+    );
+  }
+
+  static BookCategory? _parseCategory(String? value) {
+    if (value == null) return null;
+    try {
+      return BookCategory.fromString(value);
+    } catch (_) {
+      return null;
+    }
+  }
+}

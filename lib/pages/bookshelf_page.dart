@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../core/router.dart';
 import '../models/book.dart';
+import '../models/book_index_entry.dart';
 import '../services/book_service.dart';
+import '../services/remote_book_service.dart';
 import '../widgets/book_card.dart';
 
 /// 书架列表页（按模式过滤）
@@ -33,6 +37,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
       if (!mounted) return;
       setState(() {
         _entries = all.where((e) => e.mode == widget.mode).toList();
+        _error = null;
       });
     } catch (e) {
       if (!mounted) return;
@@ -111,6 +116,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
                       title: e.title,
                       coverPath: e.coverPath.isEmpty ? null : e.coverPath,
                       estimatedMinutes: e.estimatedMinutes,
+                      needsDownload: e.origin == BookOrigin.remote,
                       onTap: () => _openBook(e),
                     );
                   },
@@ -175,8 +181,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
   }
 
   Future<void> _openBook(BookIndexEntry e) async {
+    if (e.origin == BookOrigin.remote) {
+      await _downloadBook(e);
+      return;
+    }
     try {
-      final book = await BookService.instance.loadBook(e.metaPath);
+      final book = await BookService.instance.loadBook(e);
       if (!mounted) return;
       final route = e.mode == BookMode.textOnly
           ? AppRouter.textReader
@@ -186,6 +196,71 @@ class _BookshelfPageState extends State<BookshelfPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('打开失败: $err')));
+    }
+  }
+
+  /// 按需下载远端书，完成后刷新书架并打开
+  Future<void> _downloadBook(BookIndexEntry entry) async {
+    final progress = ValueNotifier<double>(0);
+    var dialogOpen = true;
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text('正在下载《${entry.title}》'),
+          content: ValueListenableBuilder<double>(
+            valueListenable: progress,
+            builder: (_, value, __) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LinearProgressIndicator(value: value <= 0 ? null : value),
+                const SizedBox(height: 12),
+                Text(value <= 0
+                    ? '准备中…'
+                    : '${(value * 100).toStringAsFixed(0)}%'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ));
+
+    try {
+      await RemoteBookService.instance.download(
+        entry,
+        onProgress: (received, total) {
+          if (total > 0) {
+            progress.value = (received / total).clamp(0.0, 1.0).toDouble();
+          }
+        },
+      );
+      if (dialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        dialogOpen = false;
+      }
+      await _load();
+      BookIndexEntry? downloaded;
+      for (final e in _entries ?? const <BookIndexEntry>[]) {
+        if (e.id == entry.id && e.origin == BookOrigin.local) {
+          downloaded = e;
+          break;
+        }
+      }
+      if (downloaded != null) {
+        await _openBook(downloaded);
+      }
+    } catch (err) {
+      if (dialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+        dialogOpen = false;
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('下载失败: $err')));
+    } finally {
+      progress.dispose();
     }
   }
 }

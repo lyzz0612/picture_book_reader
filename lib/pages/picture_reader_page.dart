@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/book.dart';
 import '../models/page.dart' as model;
+import '../widgets/book_image.dart';
 import '../widgets/text_segment_view.dart';
 
 class PictureReaderPage extends StatefulWidget {
@@ -144,11 +145,9 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
               child: KeyedSubtree(
                 key: ValueKey(_currentPage.id),
                 child: _currentPage.imagePath != null
-                    ? Image.asset(
-                        'assets/${_currentPage.imagePath}',
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) =>
-                            Container(color: Colors.grey.shade300),
+                    ? BookImage(
+                        path: _currentPage.imagePath,
+                        placeholder: Container(color: Colors.grey.shade300),
                       )
                     : Container(color: Colors.grey.shade200),
               ),
