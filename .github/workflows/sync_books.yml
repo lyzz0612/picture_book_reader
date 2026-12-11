@@ -4,10 +4,14 @@ name: Sync Books to R2
 # 文字版书目在这里维护（assets/books/ 下的 meta.json + 封面），
 # 推送后自动同步，App 端无需发版即可拿到更新。
 # 绘本版的 storybloom 分享包 ZIP 走各自的上传流程，不受本 workflow 影响。
+#
+# 凭据不落仓库：按本仓库的 GitHub OIDC 身份从 Secret Gate 拉取（cf/r2 组）。
+# 首次运行可能 403（gate 未授权本仓库）或导出 0 条，按 shared-workflows README
+# 的两跑节奏在 gate 后台授权后重跑即可。
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, main]
     paths:
       - 'assets/books/**'
       - '.github/workflows/sync_books.yml'
@@ -17,6 +21,10 @@ on:
         description: '要同步的本地目录（相对仓库根）'
         required: false
         default: 'assets/books'
+
+permissions:
+  contents: read
+  id-token: write
 
 concurrency:
   group: sync-books-${{ github.ref }}
@@ -28,42 +36,43 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure AWS CLI for Cloudflare R2
-        env:
-          R2_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
-          R2_SECRET: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
-        run: |
-          aws configure set aws_access_key_id "$R2_KEY"
-          aws configure set aws_secret_access_key "$R2_SECRET"
-          aws configure set region auto
+      - name: 拉取 R2 凭据
+        uses: lyzz0612/shared-workflows/fetch-secrets@v1
+        with:
+          group: cf/r2
 
       - name: Sync books directory to R2
         # 只同步书目文件，不做 --delete：
         # 绘本版 ZIP 由其他流程上传到同一 books/ 前缀下，这里不能误删。
         # index.json 单独处理（禁用缓存），其余文件长期缓存。
         env:
-          R2_ENDPOINT: ${{ secrets.CLOUDFLARE_R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.CLOUDFLARE_R2_BUCKET }}
-          R2_PREFIX: ${{ secrets.R2_PREFIX || 'picture-book' }}
           BOOKS_DIR: ${{ github.event.inputs.books_dir || 'assets/books' }}
+          KEY_PREFIX: ${{ vars.BOOKS_R2_PREFIX || 'picture-book' }}
         run: |
           set -euo pipefail
-          aws s3 sync "${BOOKS_DIR}/" "s3://${R2_BUCKET}/${R2_PREFIX}/books/" \
-            --endpoint-url "$R2_ENDPOINT" \
+          export AWS_ACCESS_KEY_ID="$CF_R2_ACCESS_KEY_ID"
+          export AWS_SECRET_ACCESS_KEY="$CF_R2_SECRET_ACCESS_KEY"
+          export AWS_DEFAULT_REGION=auto
+          endpoint="https://$CF_R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+
+          aws s3 sync "${BOOKS_DIR}/" "s3://$CF_R2_BUCKET/$KEY_PREFIX/books/" \
+            --endpoint-url "$endpoint" \
             --exclude "index.json" \
             --cache-control "public, max-age=86400"
 
           aws s3 cp "${BOOKS_DIR}/index.json" \
-            "s3://${R2_BUCKET}/${R2_PREFIX}/books/index.json" \
-            --endpoint-url "$R2_ENDPOINT" \
+            "s3://$CF_R2_BUCKET/$KEY_PREFIX/books/index.json" \
+            --endpoint-url "$endpoint" \
             --content-type "application/json" \
             --cache-control "no-cache"
 
       - name: Summary
         env:
-          R2_PREFIX: ${{ secrets.R2_PREFIX || 'picture-book' }}
           BOOKS_DIR: ${{ github.event.inputs.books_dir || 'assets/books' }}
+          KEY_PREFIX: ${{ vars.BOOKS_R2_PREFIX || 'picture-book' }}
         run: |
-          echo "已同步 ${BOOKS_DIR} → r2://${R2_PREFIX}/books/" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "索引地址：https://<CDN_DOMAIN>/${R2_PREFIX}/books/index.json" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "已同步 ${BOOKS_DIR} → r2://${CF_R2_BUCKET}/${KEY_PREFIX}/books/"
+            echo ""
+            echo "索引地址：${CF_R2_PUBLIC_BASE_URL%/}/${KEY_PREFIX}/books/index.json"
+          } >> "$GITHUB_STEP_SUMMARY"
