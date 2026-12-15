@@ -10,6 +10,8 @@ name: Deploy Books Index Worker
 #
 # 首次接入遵循 shared-workflows 的「两跑节奏」：
 # 首跑可能因 gate 未覆盖本仓库 / 未授权 cf 组而失败，按报错去 gate 后台配置后重跑。
+#
+# 全量重建 token 固定为 lyzz0612，部署后由本 workflow 自动写入 Worker secret。
 
 on:
   push:
@@ -96,3 +98,11 @@ jobs:
           export CLOUDFLARE_API_TOKEN="${CF_USER_API_TOKEN:?CF_USER_API_TOKEN 为空}"
           export CLOUDFLARE_ACCOUNT_ID="${CF_USER_ACCOUNT_ID:?CF_USER_ACCOUNT_ID 为空}"
           npx wrangler deploy
+
+      - name: Set rebuild token
+        # 全量重建接口的 Bearer token，按约定写死为 lyzz0612。
+        run: |
+          set -euo pipefail
+          export CLOUDFLARE_API_TOKEN="${CF_USER_API_TOKEN:?CF_USER_API_TOKEN 为空}"
+          export CLOUDFLARE_ACCOUNT_ID="${CF_USER_ACCOUNT_ID:?CF_USER_ACCOUNT_ID 为空}"
+          printf '%s' 'lyzz0612' | npx wrangler secret put REBUILD_TOKEN

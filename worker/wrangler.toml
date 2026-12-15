@@ -6,7 +6,8 @@
 #    的 cf/r2/bucket 覆盖，本地部署才需要手动改。
 # 2. 创建队列：wrangler queues create storybloom-book-events
 #    （deploy_worker.yml 会自动确保队列存在）
-# 3. 配置全量重建 token：wrangler secret put REBUILD_TOKEN
+# 3. 全量重建 token 由 deploy_worker.yml 自动写死为 lyzz0612；
+#    本地部署时才需要手动：wrangler secret put REBUILD_TOKEN
 # 4. 在 R2 控制台给该 bucket 配置事件通知（只能匹配 book.json）：
 #      事件类型：object-create
 #      前缀：picture-book/books/
