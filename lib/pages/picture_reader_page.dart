@@ -114,6 +114,31 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
     );
   }
 
+  /// 翻页/换段的横向滑动
+  ///
+  /// [AnimatedSwitcher] 会把同一个 transitionBuilder 同时套在「新进」和
+  /// 「旧出」两个 child 上，之前在里面又反向套了一层 [SlideTransition]，
+  /// 两层位移叠加：动画走完时进入的 child 仍带着 -1 倍自身宽度的位移，
+  /// 整页被推到屏幕外，只在边缘露出一点，滑动时新旧两页交错掠过。
+  /// 这里只保留一层位移，并按该 child 自己的动画状态区分进出：
+  /// - 进入（forward）：从 [direction] 一侧滑回原位；
+  /// - 离开（reverse）：从原位滑向 -[direction] 一侧。
+  Widget _slideSwitcher(Widget child, Animation<double> animation, int direction) {
+    return AnimatedBuilder(
+      animation: animation,
+      child: child,
+      builder: (context, child) {
+        final sign = animation.status == AnimationStatus.reverse
+            ? -direction
+            : direction;
+        return FractionalTranslation(
+          translation: Offset(sign * (1 - animation.value), 0),
+          child: child,
+        );
+      },
+    );
+  }
+
   Widget _buildContent() {
     return LayoutBuilder(builder: (context, constraints) {
       final maxTextHeight = constraints.maxHeight * 0.45;
@@ -134,22 +159,8 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
               duration: const Duration(milliseconds: 280),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
-              transitionBuilder: (child, anim) {
-                final inOffset = Offset(_pageDirection.toDouble(), 0);
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: inOffset,
-                    end: Offset.zero,
-                  ).animate(anim),
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: Offset.zero,
-                      end: Offset(-_pageDirection.toDouble(), 0),
-                    ).animate(anim),
-                    child: child,
-                  ),
-                );
-              },
+              transitionBuilder: (child, anim) =>
+                  _slideSwitcher(child, anim, _pageDirection),
               child: KeyedSubtree(
                 key: ValueKey(_currentPage.id),
                 child: _currentPage.imagePath != null
@@ -198,24 +209,8 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
                           duration: const Duration(milliseconds: 240),
                           switchInCurve: Curves.easeOutCubic,
                           switchOutCurve: Curves.easeInCubic,
-                          transitionBuilder: (child, anim) {
-                            final inOffset =
-                                Offset(_segmentDirection.toDouble(), 0);
-                            return SlideTransition(
-                              position: Tween<Offset>(
-                                begin: inOffset,
-                                end: Offset.zero,
-                              ).animate(anim),
-                              child: SlideTransition(
-                                position: Tween<Offset>(
-                                  begin: Offset.zero,
-                                  end:
-                                      Offset(-_segmentDirection.toDouble(), 0),
-                                ).animate(anim),
-                                child: child,
-                              ),
-                            );
-                          },
+                          transitionBuilder: (child, anim) =>
+                              _slideSwitcher(child, anim, _segmentDirection),
                           child: TextSegmentView(
                             key: ValueKey(
                                 '${_currentPage.id}-$_segmentIndex'),
