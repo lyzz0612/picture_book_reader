@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/theme.dart';
 import '../models/book.dart';
 import '../models/page.dart' as model;
 import '../widgets/book_image.dart';
@@ -189,20 +190,23 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
                 },
                 child: Container(
                   constraints: BoxConstraints(maxHeight: maxTextHeight),
-                  padding: const EdgeInsets.fromLTRB(20, 40, 20, 24),
+                  padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
                   decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Colors.transparent,
-                        Colors.black.withOpacity(0.75),
-                      ],
+                    color: AppTheme.readerPaper,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(20),
                     ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withOpacity(0.12),
+                        blurRadius: 16,
+                        offset: const Offset(0, -4),
+                      ),
+                    ],
                   ),
                   child: SingleChildScrollView(
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         AnimatedSwitcher(
@@ -216,6 +220,8 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
                                 '${_currentPage.id}-$_segmentIndex'),
                             segment: _currentPage.segments[_segmentIndex],
                             state: SegmentState.current,
+                            textStyle: AppTheme.readerCaptionStyle,
+                            textAlign: TextAlign.center,
                           ),
                         ),
                         const SizedBox(height: 8),
@@ -223,17 +229,18 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
                           children: [
                             Text(
                               '文字 ${_segmentIndex + 1}/${_currentPage.segments.length} · 图片 ${_pageIndex + 1}/${widget.book.pages.length}',
-                              style: TextStyle(
-                                color: Colors.white.withOpacity(0.5),
+                              style: const TextStyle(
+                                color: AppTheme.readerInkMuted,
                                 fontSize: 12,
+                                height: 1.4,
                               ),
                             ),
                             const Spacer(),
                             if (_currentPage.segments.length > 1)
-                              Icon(
+                              const Icon(
                                 Icons.swap_horiz,
                                 size: 14,
-                                color: Colors.white.withOpacity(0.4),
+                                color: AppTheme.readerInkMuted,
                               ),
                           ],
                         ),

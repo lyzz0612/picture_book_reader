@@ -13,10 +13,18 @@ class TextSegmentView extends StatelessWidget {
   final TextSegment segment;
   final SegmentState state;
 
+  /// 覆盖默认排版；绘本版底部字幕传入纸面正文样式，文字阅读页保持默认
+  final TextStyle? textStyle;
+
+  /// 正文对齐方式
+  final TextAlign textAlign;
+
   const TextSegmentView({
     super.key,
     required this.segment,
     required this.state,
+    this.textStyle,
+    this.textAlign = TextAlign.start,
   });
 
   @override
@@ -28,12 +36,14 @@ class TextSegmentView extends StatelessWidget {
     };
     return AnimatedDefaultTextStyle(
       duration: const Duration(milliseconds: 200),
-      style: TextStyle(
-        fontSize: 18,
-        height: 1.6,
-        color: color,
-        fontWeight: weight,
-      ),
+      textAlign: textAlign,
+      style: textStyle ??
+          TextStyle(
+            fontSize: 18,
+            height: 1.6,
+            color: color,
+            fontWeight: weight,
+          ),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: Text(segment.text),
