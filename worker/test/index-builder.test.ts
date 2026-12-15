@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildEntry,
+  buildTextEntry,
   estimateMinutes,
   normalizeDirectory,
   normalizeIndex,
@@ -65,13 +66,19 @@ describe("parseBookKey", () => {
     ).toBe("pictures/abc");
   });
 
-  it("拒绝 index.json、text-books、深层路径和其它目录", () => {
+  it("接受 <directory>/text-books/<bookId>/book.json 并返回相对书目录", () => {
+    expect(
+      parseBookKey(`${directory}/text-books/abc/book.json`, directory),
+    ).toBe("text-books/abc");
+  });
+
+  it("拒绝 index.json、其它子目录、深层路径和其它目录", () => {
     expect(parseBookKey(`${directory}/index.json`, directory)).toBeNull();
     expect(
       parseBookKey(`${directory}/abc/nested/book.json`, directory),
     ).toBeNull();
     expect(
-      parseBookKey(`${directory}/text-books/abc/book.json`, directory),
+      parseBookKey(`${directory}/drafts/abc/book.json`, directory),
     ).toBeNull();
     expect(parseBookKey(`other/abc/book.json`, directory)).toBeNull();
   });
@@ -83,6 +90,15 @@ describe("estimateMinutes", () => {
     expect(estimateMinutes([{ text: "字".repeat(300) }])).toBe(1);
     expect(estimateMinutes([{ text: "字".repeat(301) }])).toBe(2);
     expect(estimateMinutes([{ text: "字".repeat(100_000) }])).toBe(60);
+  });
+
+  it("文字版从 segments[].text 统计字数", () => {
+    expect(estimateMinutes([{ segments: [{ text: "字".repeat(301) }] }])).toBe(2);
+    expect(
+      estimateMinutes([
+        { text: "字".repeat(300), segments: [{ text: "字".repeat(300) }] },
+      ]),
+    ).toBe(1);
   });
 });
 
@@ -193,6 +209,67 @@ describe("buildEntry", () => {
   });
 });
 
+describe("buildTextEntry", () => {
+  const pages = [{ segments: [{ text: "字".repeat(301) }] }];
+
+  it("生成 textOnly 条目，不带 format 与 zipUrl", () => {
+    const entry = buildTextEntry({
+      bookPath: "text-books/text-1",
+      book: {
+        title: "睡前故事集",
+        coverPath: "text-books/text-1/cover.png",
+        pages,
+      },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 4096,
+      coverName: "cover.png",
+    });
+
+    expect(entry).toEqual({
+      id: "text-1",
+      title: "睡前故事集",
+      mode: "textOnly",
+      coverUrl: `${publicBaseUrl}/${directory}/text-books/text-1/cover.png`,
+      bookUrl: `${publicBaseUrl}/${directory}/text-books/text-1/book.json`,
+      estimatedMinutes: 2,
+      sizeBytes: 4096,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      textInImage: true,
+    });
+    expect(entry).not.toHaveProperty("format");
+    expect(entry).not.toHaveProperty("zipUrl");
+  });
+
+  it("封面缺失时省略 coverUrl", () => {
+    const entry = buildTextEntry({
+      bookPath: "text-books/text-2",
+      book: { title: "另一本", pages },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 10,
+      coverName: null,
+    });
+    expect(entry?.mode).toBe("textOnly");
+    expect(entry).not.toHaveProperty("coverUrl");
+  });
+
+  it("缺少 pages 时返回 null", () => {
+    expect(
+      buildTextEntry({
+        bookPath: "text-books/text-3",
+        book: {},
+        directory,
+        publicBaseUrl,
+        updatedAt: "2026-12-15T11:00:00.000Z",
+        sizeBytes: 10,
+      }),
+    ).toBeNull();
+  });
+});
+
 describe("index merge", () => {
   it("同一事件重复消费不会产生重复条目", () => {
     const entry = entryFor();
@@ -254,5 +331,20 @@ describe("index merge", () => {
       books: [{ ...entryFor(), format: "unknown" }],
     });
     expect(normalized.books).toHaveLength(0);
+  });
+
+  it("保留无封面、无 format/zipUrl 的文字版条目", () => {
+    const textEntry = {
+      id: "text-1",
+      title: "睡前故事集",
+      mode: "textOnly",
+      bookUrl: `${publicBaseUrl}/${directory}/text-books/text-1/book.json`,
+      estimatedMinutes: 2,
+      sizeBytes: 10,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      textInImage: true,
+    };
+    const normalized = normalizeIndex({ books: [entryFor(), textEntry] });
+    expect(normalized.books.map((item) => item.id)).toEqual(["book-1", "text-1"]);
   });
 });

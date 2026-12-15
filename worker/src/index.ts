@@ -12,6 +12,7 @@
 
 import {
   buildEntry,
+  buildTextEntry,
   normalizeDirectory,
   normalizeIndex,
   parseBookKey,
@@ -71,6 +72,36 @@ async function writeIndex(env: Env, index: IndexFile): Promise<void> {
   });
 }
 
+/** 文字版封面可选：优先用 book.json 引用的文件名，否则探测常见封面名。 */
+async function loadTextCover(
+  env: Env,
+  prefix: string,
+  book: BookJson,
+): Promise<{ name: string; size: number } | null> {
+  let referenced: string | null = null;
+  for (const value of [book.cover, book.coverPath]) {
+    if (typeof value !== "string") continue;
+    const name = value.trim().split("/").pop();
+    if (name) {
+      referenced = name;
+      break;
+    }
+  }
+
+  const names = referenced
+    ? [referenced]
+    : ["cover.webp", "cover.png", "cover.jpg", "cover.jpeg"];
+  const objects = await Promise.all(
+    names.map((name) => env.BOOKS.head(`${prefix}/${name}`)),
+  );
+  const index = objects.findIndex((object) => object !== null);
+  if (index < 0) return null;
+
+  const name = names[index];
+  const object = objects[index];
+  return name && object ? { name, size: object.size } : null;
+}
+
 async function loadEntry(
   env: Env,
   bookPath: string,
@@ -89,6 +120,23 @@ async function loadEntry(
   }
   if (!Array.isArray(book.pages) || book.pages.length === 0) {
     return { entry: null, reason: "book.json 缺少 pages" };
+  }
+
+  if (bookPath.startsWith("text-books/")) {
+    const cover = await loadTextCover(env, prefix, book);
+    const entry = buildTextEntry({
+      bookPath,
+      book,
+      directory: env.DIRECTORY,
+      publicBaseUrl: env.PUBLIC_BASE_URL,
+      updatedAt: bookObject.uploaded.toISOString(),
+      sizeBytes: bookObject.size + (cover?.size ?? 0),
+      coverName: cover?.name ?? null,
+    });
+    if (!entry) {
+      return { entry: null, reason: "book.json 结构不完整" };
+    }
+    return { entry };
   }
 
   const [cover, zip] = await Promise.all([
@@ -281,7 +329,7 @@ export default {
         const key = extractObjectKey(message.body);
         const bookPath = key ? parseBookKey(key, env.DIRECTORY) : null;
         if (!bookPath) {
-          // 不是 `<directory>/<bookId>/book.json` 或 `<directory>/pictures/<bookId>/book.json`，
+          // 不是 `<directory>/(pictures|text-books/)?<bookId>/book.json`，
           // 直接丢弃，避免无意义重试。
           console.warn(`[books-index] 忽略无关消息: ${key ?? "<unknown>"}`);
           message.ack();
