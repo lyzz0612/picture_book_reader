@@ -8,20 +8,35 @@ export interface BookJson {
   title?: unknown;
   summary?: unknown;
   cover?: unknown;
+  coverPath?: unknown;
   pages?: unknown;
 }
+
+/**
+ * 绘本包格式：
+ * - `zip`：旧格式，内页图片打在 `images.zip` 里；
+ * - `images`：新格式，内页图片（`page-01.webp` 等）与 `book.json` 平铺同级。
+ */
+export type BookFormat = "zip" | "images";
+
+export type BookMode = "pictureBook" | "textOnly";
 
 export interface IndexEntry {
   id: string;
   title: string;
-  mode: "pictureBook";
-  coverUrl: string;
+  mode: BookMode;
+  /** 仅绘本版有值；文字版没有阅读包格式。 */
+  format?: BookFormat;
+  /** 文字版封面可选，缺失时省略。 */
+  coverUrl?: string;
   bookUrl: string;
-  zipUrl: string;
+  /** 仅 `zip` 格式有值；直传图片与文字版省略。 */
+  zipUrl?: string;
   estimatedMinutes: number;
   sizeBytes: number;
   updatedAt: string;
-  textInImage: false;
+  /** 绘本版为 false；文字版为 true。 */
+  textInImage: boolean;
 }
 
 export interface IndexFile {
@@ -29,12 +44,26 @@ export interface IndexFile {
 }
 
 export interface BuildEntryInput {
-  bookId: string;
+  /** 相对 DIRECTORY 的书目录，如 `book-1` 或 `pictures/book-1`。 */
+  bookPath: string;
   book: BookJson;
   directory: string;
   publicBaseUrl: string;
   updatedAt: string;
   sizeBytes: number;
+  format: BookFormat;
+}
+
+export interface BuildTextEntryInput {
+  /** 相对 DIRECTORY 的书目录，如 `text-books/book-1`。 */
+  bookPath: string;
+  book: BookJson;
+  directory: string;
+  publicBaseUrl: string;
+  updatedAt: string;
+  sizeBytes: number;
+  /** 已验证存在的封面文件名；没有封面时传 null 或省略。 */
+  coverName?: string | null;
 }
 
 /** 目录两侧都不保留 `/`，避免拼出双斜杠。 */
@@ -47,7 +76,10 @@ export function normalizeDirectory(value: string): string {
 }
 
 /**
- * 只接受 `<directory>/<bookId>/book.json`，返回 bookId。
+ * 接受 `<directory>/<bookId>/book.json`（zip 格式）、
+ * `<directory>/pictures/<bookId>/book.json`（直传图片格式）与
+ * `<directory>/text-books/<bookId>/book.json`（文字版），
+ * 返回相对 DIRECTORY 的书目录（如 `book-1`、`pictures/book-1`）。
  * 其它对象（包括 `index.json`、更深层级）一律返回 null。
  */
 export function parseBookKey(key: string, directory: string): string | null {
@@ -55,26 +87,59 @@ export function parseBookKey(key: string, directory: string): string | null {
   if (!key.startsWith(prefix)) return null;
 
   const segments = key.slice(prefix.length).split("/");
-  if (segments.length !== 2 || segments[1] !== "book.json") return null;
+  let bookPath: string | null = null;
 
-  const bookId = segments[0];
+  if (segments.length === 2 && segments[1] === "book.json") {
+    bookPath = segments[0] ?? null;
+  } else if (
+    segments.length === 3 &&
+    (segments[0] === "pictures" || segments[0] === "text-books") &&
+    segments[2] === "book.json"
+  ) {
+    bookPath = segments[1] ? `${segments[0]}/${segments[1]}` : null;
+  }
+
+  if (!bookPath) return null;
+  const bookId = bookPath.split("/").pop();
   if (!bookId || bookId === "." || bookId === "..") return null;
-  return bookId;
+  return bookPath;
 }
 
-/** ceil(totalChars / 300)，限制在 1–60。 */
+/** ceil(totalChars / 300)，限制在 1–60。文字版正文在 `segments[].text` 里。 */
 export function estimateMinutes(pages: unknown): number {
   let totalChars = 0;
   if (Array.isArray(pages)) {
     for (const page of pages) {
       if (!page || typeof page !== "object") continue;
-      const text = (page as { text?: unknown }).text;
-      if (typeof text === "string") {
-        totalChars += Array.from(text.trim()).length;
+      const record = page as { text?: unknown; segments?: unknown };
+      if (typeof record.text === "string") {
+        totalChars += Array.from(record.text.trim()).length;
+      } else if (Array.isArray(record.segments)) {
+        for (const segment of record.segments) {
+          if (!segment || typeof segment !== "object") continue;
+          const text = (segment as { text?: unknown }).text;
+          if (typeof text === "string") {
+            totalChars += Array.from(text.trim()).length;
+          }
+        }
       }
     }
   }
   return Math.min(60, Math.max(1, Math.ceil(totalChars / 300)));
+}
+
+/** `pages[].image` 引用的内页图片文件名，去重并保持原顺序。 */
+export function referencedPageImages(pages: unknown): string[] {
+  if (!Array.isArray(pages)) return [];
+  const names = new Set<string>();
+  for (const page of pages) {
+    if (!page || typeof page !== "object") continue;
+    const image = (page as { image?: unknown }).image;
+    if (typeof image !== "string") continue;
+    const name = image.trim();
+    if (name) names.add(name);
+  }
+  return [...names];
 }
 
 function joinUrl(base: string, ...parts: string[]): string {
@@ -90,14 +155,18 @@ function joinUrl(base: string, ...parts: string[]): string {
  * 由 book.json 构建索引条目；缺少页面等结构性问题返回 null，由调用方跳过并记录日志。
  */
 export function buildEntry(input: BuildEntryInput): IndexEntry | null {
-  const { bookId, book, directory, publicBaseUrl, sizeBytes } = input;
+  const { bookPath, book, directory, publicBaseUrl, sizeBytes, format } = input;
+  const pathSegments = bookPath
+    .split("/")
+    .filter((segment) => segment.length > 0);
+  const bookId = pathSegments[pathSegments.length - 1];
   if (!bookId || !book || typeof book !== "object") return null;
 
   const pages = book.pages;
   if (!Array.isArray(pages) || pages.length === 0) return null;
 
   const dir = normalizeDirectory(directory);
-  const bookSegment = encodeURIComponent(bookId);
+  const urlPath = pathSegments.map((segment) => encodeURIComponent(segment));
   const title =
     typeof book.title === "string" && book.title.trim()
       ? book.title.trim()
@@ -111,9 +180,12 @@ export function buildEntry(input: BuildEntryInput): IndexEntry | null {
     id: bookId,
     title,
     mode: "pictureBook",
-    coverUrl: joinUrl(publicBaseUrl, dir, bookSegment, "cover.webp"),
-    bookUrl: joinUrl(publicBaseUrl, dir, bookSegment, "book.json"),
-    zipUrl: joinUrl(publicBaseUrl, dir, bookSegment, "images.zip"),
+    format,
+    coverUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "cover.webp"),
+    bookUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "book.json"),
+    ...(format === "zip"
+      ? { zipUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "images.zip") }
+      : {}),
     estimatedMinutes: estimateMinutes(pages),
     sizeBytes:
       Number.isFinite(sizeBytes) && sizeBytes >= 0
@@ -124,21 +196,78 @@ export function buildEntry(input: BuildEntryInput): IndexEntry | null {
   };
 }
 
+/**
+ * 由文字版 book.json 构建索引条目；缺少页面返回 null。
+ * 文字版没有 zipUrl / format，封面存在时才输出 coverUrl。
+ */
+export function buildTextEntry(input: BuildTextEntryInput): IndexEntry | null {
+  const { bookPath, book, directory, publicBaseUrl, sizeBytes, coverName } =
+    input;
+  const pathSegments = bookPath
+    .split("/")
+    .filter((segment) => segment.length > 0);
+  const bookId = pathSegments[pathSegments.length - 1];
+  if (!bookId || !book || typeof book !== "object") return null;
+
+  const pages = book.pages;
+  if (!Array.isArray(pages) || pages.length === 0) return null;
+
+  const dir = normalizeDirectory(directory);
+  const urlPath = pathSegments.map((segment) => encodeURIComponent(segment));
+  const title =
+    typeof book.title === "string" && book.title.trim()
+      ? book.title.trim()
+      : bookId;
+  const updatedAt =
+    typeof input.updatedAt === "string" && input.updatedAt
+      ? input.updatedAt
+      : new Date().toISOString();
+  const coverUrl =
+    typeof coverName === "string" && coverName
+      ? joinUrl(publicBaseUrl, dir, ...urlPath, encodeURIComponent(coverName))
+      : null;
+
+  return {
+    id: bookId,
+    title,
+    mode: "textOnly",
+    ...(coverUrl ? { coverUrl } : {}),
+    bookUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "book.json"),
+    estimatedMinutes: estimateMinutes(pages),
+    sizeBytes:
+      Number.isFinite(sizeBytes) && sizeBytes >= 0
+        ? Math.trunc(sizeBytes)
+        : 0,
+    updatedAt,
+    textInImage: true,
+  };
+}
+
 function isIndexEntry(value: unknown): value is IndexEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Record<string, unknown>;
+  const modeValid = entry.mode === "pictureBook" || entry.mode === "textOnly";
+  const formatValid =
+    entry.format === undefined ||
+    entry.format === "zip" ||
+    entry.format === "images";
+  const coverUrlValid =
+    entry.coverUrl === undefined || typeof entry.coverUrl === "string";
+  const zipUrlValid =
+    entry.zipUrl === undefined || typeof entry.zipUrl === "string";
   return (
     typeof entry.id === "string" &&
     entry.id.length > 0 &&
     typeof entry.title === "string" &&
-    entry.mode === "pictureBook" &&
-    typeof entry.coverUrl === "string" &&
+    modeValid &&
+    formatValid &&
+    coverUrlValid &&
     typeof entry.bookUrl === "string" &&
-    typeof entry.zipUrl === "string" &&
+    zipUrlValid &&
     typeof entry.estimatedMinutes === "number" &&
     typeof entry.sizeBytes === "number" &&
     typeof entry.updatedAt === "string" &&
-    entry.textInImage === false
+    typeof entry.textInImage === "boolean"
   );
 }
 
