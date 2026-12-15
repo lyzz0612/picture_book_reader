@@ -15,6 +15,12 @@ class PictureReaderPage extends StatefulWidget {
 }
 
 class _PictureReaderPageState extends State<PictureReaderPage> {
+  /// 双栏「书页」布局的最小宽度：宽度够（平板、横屏）时左图右文
+  static const double _spreadMinWidth = 720;
+
+  /// 单栏时字幕最多占用的页面高度比例
+  static const double _captionMaxHeightRatio = 0.45;
+
   int _pageIndex = 0;
   int _segmentIndex = 0;
   // 切换方向：1 = 前进（下一段/下一页），-1 = 后退（上一段/上一页）
@@ -142,116 +148,204 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
 
   Widget _buildContent() {
     return LayoutBuilder(builder: (context, constraints) {
-      final maxTextHeight = constraints.maxHeight * 0.45;
-      return Stack(
-        fit: StackFit.expand,
-        children: [
+      if (constraints.maxWidth >= _spreadMinWidth) {
+        return _buildSpread();
+      }
+      return _buildStacked(constraints);
+    });
+  }
+
+  /// 手机竖屏：插画在上方（落在页面中间偏上），字幕在下方单独占位，互不遮挡
+  Widget _buildStacked(BoxConstraints constraints) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: Align(
+            alignment: const Alignment(0, -0.12),
+            child: _buildImagePane(),
+          ),
+        ),
+        if (_hasSegments)
           GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onHorizontalDragEnd: (details) {
-              final v = details.primaryVelocity ?? 0;
-              if (v < -100) {
-                _nextPage();
-              } else if (v > 100) {
-                _prevPage();
-              }
-            },
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 280),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              transitionBuilder: (child, anim) =>
-                  _slideSwitcher(child, anim, _pageDirection),
-              child: KeyedSubtree(
-                key: ValueKey(_currentPage.id),
-                child: _currentPage.imagePath != null
-                    ? BookImage(
-                        path: _currentPage.imagePath,
-                        placeholder: Container(color: Colors.grey.shade300),
-                      )
-                    : Container(color: Colors.grey.shade200),
+            onHorizontalDragEnd: _onSegmentDragEnd,
+            child: Container(
+              constraints: BoxConstraints(
+                maxHeight: constraints.maxHeight * _captionMaxHeightRatio,
               ),
+              padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+              decoration: BoxDecoration(
+                color: AppTheme.readerPaper,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(20),
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.12),
+                    blurRadius: 16,
+                    offset: const Offset(0, -4),
+                  ),
+                ],
+              ),
+              child: SingleChildScrollView(child: _buildCaption()),
             ),
           ),
-          if (_hasSegments)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onHorizontalDragEnd: (details) {
-                  final v = details.primaryVelocity ?? 0;
-                  if (v < -100) {
-                    _nextSegment();
-                  } else if (v > 100) {
-                    _prevSegment();
-                  }
-                },
-                child: Container(
-                  constraints: BoxConstraints(maxHeight: maxTextHeight),
-                  padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-                  decoration: BoxDecoration(
-                    color: AppTheme.readerPaper,
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(20),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withOpacity(0.12),
-                        blurRadius: 16,
-                        offset: const Offset(0, -4),
-                      ),
-                    ],
-                  ),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 240),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeInCubic,
-                          transitionBuilder: (child, anim) =>
-                              _slideSwitcher(child, anim, _segmentDirection),
-                          child: TextSegmentView(
-                            key: ValueKey(
-                                '${_currentPage.id}-$_segmentIndex'),
-                            segment: _currentPage.segments[_segmentIndex],
-                            state: SegmentState.current,
-                            textStyle: AppTheme.readerCaptionStyle,
-                            textAlign: TextAlign.center,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Text(
-                              '文字 ${_segmentIndex + 1}/${_currentPage.segments.length} · 图片 ${_pageIndex + 1}/${widget.book.pages.length}',
-                              style: const TextStyle(
-                                color: AppTheme.readerInkMuted,
-                                fontSize: 12,
-                                height: 1.4,
-                              ),
-                            ),
-                            const Spacer(),
-                            if (_currentPage.segments.length > 1)
-                              const Icon(
-                                Icons.swap_horiz,
-                                size: 14,
-                                color: AppTheme.readerInkMuted,
-                              ),
-                          ],
-                        ),
-                      ],
+      ],
+    );
+  }
+
+  /// 平板（宽度充足）：书页形式，左侧插画、右侧正文
+  Widget _buildSpread() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1080),
+          child: Container(
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: AppTheme.readerPaper,
+              borderRadius: BorderRadius.circular(24),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.10),
+                  blurRadius: 24,
+                  offset: const Offset(0, 10),
+                ),
+              ],
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  flex: 11,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: ColoredBox(
+                      // 与 storybloom 绘本页图片槽同色：纸色上叠 7% 墨色
+                      color: AppTheme.readerInk.withOpacity(0.07),
+                      child: _buildImagePane(),
                     ),
                   ),
                 ),
+                const SizedBox(width: 28),
+                Expanded(
+                  flex: 9,
+                  child: _hasSegments
+                      ? GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onHorizontalDragEnd: _onSegmentDragEnd,
+                          child: LayoutBuilder(builder: (context, box) {
+                            return SingleChildScrollView(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 16),
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  minHeight: box.maxHeight - 32,
+                                ),
+                                child: Center(child: _buildCaption()),
+                              ),
+                            );
+                          }),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _onPageDragEnd(DragEndDetails details) {
+    final v = details.primaryVelocity ?? 0;
+    if (v < -100) {
+      _nextPage();
+    } else if (v > 100) {
+      _prevPage();
+    }
+  }
+
+  void _onSegmentDragEnd(DragEndDetails details) {
+    final v = details.primaryVelocity ?? 0;
+    if (v < -100) {
+      _nextSegment();
+    } else if (v > 100) {
+      _prevSegment();
+    }
+  }
+
+  /// 插画：左右滑动翻页；等比铺满可用宽度，不裁切画面
+  Widget _buildImagePane() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragEnd: _onPageDragEnd,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 280),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) =>
+            _slideSwitcher(child, anim, _pageDirection),
+        child: KeyedSubtree(
+          key: ValueKey(_currentPage.id),
+          child: SizedBox(
+            width: double.infinity,
+            child: _currentPage.imagePath != null
+                ? BookImage(
+                    path: _currentPage.imagePath,
+                    fit: BoxFit.contain,
+                    placeholder: Container(color: Colors.grey.shade300),
+                  )
+                : Container(color: Colors.grey.shade200),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 字幕：当前文字段 + 进度行
+  Widget _buildCaption() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 240),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, anim) =>
+              _slideSwitcher(child, anim, _segmentDirection),
+          child: TextSegmentView(
+            key: ValueKey('${_currentPage.id}-$_segmentIndex'),
+            segment: _currentPage.segments[_segmentIndex],
+            state: SegmentState.current,
+            textStyle: AppTheme.readerCaptionStyle,
+            textAlign: TextAlign.center,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Text(
+              '文字 ${_segmentIndex + 1}/${_currentPage.segments.length} · 图片 ${_pageIndex + 1}/${widget.book.pages.length}',
+              style: const TextStyle(
+                color: AppTheme.readerInkMuted,
+                fontSize: 12,
+                height: 1.4,
               ),
             ),
-        ],
-      );
-    });
+            const Spacer(),
+            if (_currentPage.segments.length > 1)
+              const Icon(
+                Icons.swap_horiz,
+                size: 14,
+                color: AppTheme.readerInkMuted,
+              ),
+          ],
+        ),
+      ],
+    );
   }
 }
