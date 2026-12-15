@@ -46,3 +46,7 @@ max_retries = 10
 [vars]
 DIRECTORY = "picture-book/books"
 PUBLIC_BASE_URL = "https://r2.skyup.top"
+
+[triggers]
+# 每 5 分钟定时全量重建 index.json，替代付费的 R2 事件通知。
+crons = ["*/5 * * * *"]

@@ -4,6 +4,7 @@
  * - 消费 Cloudflare Queue：R2 的 `<DIRECTORY>/<bookId>/book.json` 创建事件
  * - 增量更新 `<DIRECTORY>/index.json`（按 id upsert，重复消费幂等）
  * - `POST /rebuild`（Bearer REBUILD_TOKEN）投递全量重建任务
+ * - Cron（每 5 分钟）直接执行全量重建，替代付费的 R2 事件通知
  *
  * 所有 index.json 写入都发生在 Queue consumer 里，并把
  * `max_concurrency` 设为 1（见 wrangler.toml），因此读改写天然串行。
@@ -205,7 +206,9 @@ async function processBook(env: Env, bookPath: string): Promise<void> {
   console.log(`[books-index] 更新 ${bookPath}`);
 }
 
-async function rebuild(env: Env): Promise<{ books: number; skipped: number }> {
+async function rebuild(
+  env: Env,
+): Promise<{ scanned: number; books: number; skipped: number }> {
   const directory = directoryOf(env);
   const bookPaths: string[] = [];
   let cursor: string | undefined;
@@ -236,9 +239,9 @@ async function rebuild(env: Env): Promise<{ books: number; skipped: number }> {
 
   await writeIndex(env, replaceEntries(entries));
   console.log(
-    `[books-index] 全量重建完成: ${entries.length} 本，跳过 ${skipped} 个`,
+    `[books-index] 全量重建完成: 扫描到 ${bookPaths.length} 本，写入 ${entries.length} 本，跳过 ${skipped} 个`,
   );
-  return { books: entries.length, skipped };
+  return { scanned: bookPaths.length, books: entries.length, skipped };
 }
 
 function extractObjectKey(body: unknown): string | null {
@@ -316,6 +319,29 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
 
 export default {
   fetch: handleFetch,
+
+  /**
+   * 定时全量重建（wrangler.toml 的 crons 触发器），不经过 HTTP、不校验 token，
+   * 直接复用 rebuild()，避免依赖付费的 R2 事件通知。
+   */
+  async scheduled(
+    controller: ScheduledController,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    console.log(
+      `[books-index] 定时重建开始: ${new Date(controller.scheduledTime).toISOString()}`,
+    );
+    try {
+      const result = await rebuild(env);
+      console.log(
+        `[books-index] 定时重建写入完成: 扫描到 ${result.scanned} 本，写入 ${result.books} 本，跳过 ${result.skipped} 个`,
+      );
+    } catch (error) {
+      console.error(`[books-index] 定时重建失败: ${String(error)}`);
+      throw error;
+    }
+  },
 
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
     for (const message of batch.messages) {
