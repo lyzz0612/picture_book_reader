@@ -1,7 +1,7 @@
-# StoryBloom R2 绘本索引 Worker
+# StoryBloom R2 书库索引 Worker
 #
 # 部署前准备：
-# 1. 把下面的 bucket_name 换成实际存放绘本目录的 R2 bucket。
+# 1. 把下面的 bucket_name 换成实际存放书库目录的 R2 bucket。
 #    走 GitHub Actions 时由 .github/workflows/deploy_worker.yml 用 Secret Gate
 #    的 cf/r2/bucket 覆盖，本地部署才需要手动改。
 # 2. 创建队列：wrangler queues create storybloom-book-events
@@ -13,9 +13,12 @@
 #      前缀：picture-book/books/
 #      后缀：book.json
 #      队列：storybloom-book-events
-#    前缀必须与 [vars] DIRECTORY 保持一致。
+#    前缀必须与 [vars] DIRECTORY 保持一致；前缀匹配两个子目录：
+#      picture-book/books/text-books/<bookId>/book.json  文本故事 → 文字版条目
+#      picture-book/books/pictures/<bookId>/book.json    绘本     → 绘本版条目
+#    索引统一写到 picture-book/books/index.json。
 # 5. 部署：wrangler deploy
-# 6. 首次上线执行一次全量重建：
+# 6. 首次上线（或迁移目录后）执行一次全量重建：
 #      curl -X POST -H "Authorization: Bearer $REBUILD_TOKEN" https://<worker>/rebuild
 #
 # 目录（DIRECTORY）不写死在代码里：Worker、R2 事件过滤、App 的

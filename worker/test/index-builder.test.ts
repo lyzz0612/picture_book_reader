@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  PICTURE_BOOKS_SUBDIR,
+  TEXT_BOOKS_SUBDIR,
   buildEntry,
   estimateMinutes,
   normalizeDirectory,
   normalizeIndex,
   parseBookKey,
   replaceEntries,
+  subdirectoryOf,
   upsertEntry,
   type IndexEntry,
 } from "../src/index-builder";
@@ -29,9 +32,9 @@ function entryFor(overrides: Partial<IndexEntry> = {}): IndexEntry {
     id: "book-1",
     title: "小兔子的冒险",
     mode: "pictureBook",
-    coverUrl: `${publicBaseUrl}/${directory}/book-1/cover.webp`,
-    bookUrl: `${publicBaseUrl}/${directory}/book-1/book.json`,
-    zipUrl: `${publicBaseUrl}/${directory}/book-1/images.zip`,
+    coverUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/cover.webp`,
+    bookUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/book.json`,
+    zipUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/images.zip`,
     estimatedMinutes: 1,
     sizeBytes: 10,
     updatedAt: "2026-12-15T11:00:00.000Z",
@@ -52,17 +55,44 @@ describe("normalizeDirectory", () => {
   });
 });
 
+describe("subdirectoryOf", () => {
+  it("文本故事与绘本分别落在 text-books / pictures", () => {
+    expect(subdirectoryOf("textOnly")).toBe("text-books");
+    expect(subdirectoryOf("pictureBook")).toBe("pictures");
+  });
+});
+
 describe("parseBookKey", () => {
-  it("只接受 <directory>/<bookId>/book.json", () => {
-    expect(parseBookKey(`${directory}/abc/book.json`, directory)).toBe("abc");
+  it("识别两个子目录下的 book.json", () => {
+    expect(
+      parseBookKey(`${directory}/${TEXT_BOOKS_SUBDIR}/abc/book.json`, directory),
+    ).toEqual({ kind: "textOnly", bookId: "abc" });
+    expect(
+      parseBookKey(
+        `${directory}/${PICTURE_BOOKS_SUBDIR}/abc/book.json`,
+        directory,
+      ),
+    ).toEqual({ kind: "pictureBook", bookId: "abc" });
   });
 
-  it("拒绝 index.json、深层路径和其它目录", () => {
+  it("拒绝 index.json、未知子目录、旧扁平路径、更深层级和其它目录", () => {
     expect(parseBookKey(`${directory}/index.json`, directory)).toBeNull();
     expect(
-      parseBookKey(`${directory}/abc/nested/book.json`, directory),
+      parseBookKey(`${directory}/others/abc/book.json`, directory),
     ).toBeNull();
-    expect(parseBookKey(`other/abc/book.json`, directory)).toBeNull();
+    expect(parseBookKey(`${directory}/abc/book.json`, directory)).toBeNull();
+    expect(
+      parseBookKey(
+        `${directory}/${TEXT_BOOKS_SUBDIR}/abc/nested/book.json`,
+        directory,
+      ),
+    ).toBeNull();
+    expect(
+      parseBookKey(`other/${TEXT_BOOKS_SUBDIR}/abc/book.json`, directory),
+    ).toBeNull();
+    expect(
+      parseBookKey(`${directory}/${TEXT_BOOKS_SUBDIR}/book.json`, directory),
+    ).toBeNull();
   });
 });
 
@@ -73,26 +103,38 @@ describe("estimateMinutes", () => {
     expect(estimateMinutes([{ text: "字".repeat(301) }])).toBe(2);
     expect(estimateMinutes([{ text: "字".repeat(100_000) }])).toBe(60);
   });
+
+  it("也统计文字版 segments 里的字数", () => {
+    expect(
+      estimateMinutes([
+        { segments: [{ text: "字".repeat(200) }, { text: "字".repeat(101) }] },
+      ]),
+    ).toBe(2);
+  });
 });
 
 describe("buildEntry", () => {
-  it("生成绝对 URL、固定字段和字数估算", () => {
+  it("绘本版：生成绝对 URL、zipUrl 与字数估算", () => {
     const entry = buildEntry({
       bookId: "book-1",
-      book: book([{ kind: "inner", page: 1, text: "字".repeat(301), image: "page-01.webp" }]),
+      kind: "pictureBook",
+      book: book([
+        { kind: "inner", page: 1, text: "字".repeat(301), image: "page-01.webp" },
+      ]),
       directory,
       publicBaseUrl: `${publicBaseUrl}/`,
       updatedAt: "2026-12-15T11:00:00.000Z",
       sizeBytes: 1234567,
+      coverFileName: "cover.webp",
     });
 
     expect(entry).toEqual({
       id: "book-1",
       title: "小兔子的冒险",
       mode: "pictureBook",
-      coverUrl: `${publicBaseUrl}/${directory}/book-1/cover.webp`,
-      bookUrl: `${publicBaseUrl}/${directory}/book-1/book.json`,
-      zipUrl: `${publicBaseUrl}/${directory}/book-1/images.zip`,
+      coverUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/cover.webp`,
+      bookUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/book.json`,
+      zipUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-1/images.zip`,
       estimatedMinutes: 2,
       sizeBytes: 1234567,
       updatedAt: "2026-12-15T11:00:00.000Z",
@@ -100,14 +142,63 @@ describe("buildEntry", () => {
     });
   });
 
+  it("文字版：没有 zipUrl，封面可缺省，并带上分类与声明时长", () => {
+    const entry = buildEntry({
+      bookId: "story-1",
+      kind: "textOnly",
+      book: {
+        title: "白雪公主",
+        category: "foreignFable",
+        estimatedMinutes: 11,
+        pages: [{ segments: [{ text: "很久很久以前" }] }],
+      },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 2048,
+    });
+
+    expect(entry).toEqual({
+      id: "story-1",
+      title: "白雪公主",
+      mode: "textOnly",
+      coverUrl: "",
+      bookUrl: `${publicBaseUrl}/${directory}/${TEXT_BOOKS_SUBDIR}/story-1/book.json`,
+      estimatedMinutes: 11,
+      sizeBytes: 2048,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      textInImage: false,
+      category: "foreignFable",
+    });
+    expect(entry?.zipUrl).toBeUndefined();
+  });
+
+  it("文字版有封面时拼出 coverUrl", () => {
+    const entry = buildEntry({
+      bookId: "story-2",
+      kind: "textOnly",
+      book: { pages: [{ segments: [{ text: "x" }] }] },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 1,
+      coverFileName: "cover.png",
+    });
+    expect(entry?.coverUrl).toBe(
+      `${publicBaseUrl}/${directory}/${TEXT_BOOKS_SUBDIR}/story-2/cover.png`,
+    );
+  });
+
   it("title 为空时回退 bookId", () => {
     const entry = buildEntry({
       bookId: "book-2",
+      kind: "pictureBook",
       book: { pages: [{ text: "x" }], title: "   " },
       directory,
       publicBaseUrl,
       updatedAt: "2026-12-15T11:00:00.000Z",
       sizeBytes: 1,
+      coverFileName: "cover.webp",
     });
     expect(entry?.title).toBe("book-2");
   });
@@ -116,6 +207,7 @@ describe("buildEntry", () => {
     expect(
       buildEntry({
         bookId: "book-3",
+        kind: "pictureBook",
         book: {},
         directory,
         publicBaseUrl,
@@ -126,6 +218,7 @@ describe("buildEntry", () => {
     expect(
       buildEntry({
         bookId: "book-4",
+        kind: "textOnly",
         book: { pages: [] },
         directory,
         publicBaseUrl,
@@ -149,7 +242,7 @@ describe("index merge", () => {
     const second = entryFor({
       id: "book-0",
       title: "另一本",
-      coverUrl: `${publicBaseUrl}/${directory}/book-0/cover.webp`,
+      coverUrl: `${publicBaseUrl}/${directory}/${PICTURE_BOOKS_SUBDIR}/book-0/cover.webp`,
     });
     const index = upsertEntry(upsertEntry({ books: [] }, first), second);
     expect(index.books.map((item) => item.id)).toEqual(["book-0", "book-1"]);
@@ -170,10 +263,22 @@ describe("index merge", () => {
   });
 
   it("损坏的 index.json 会过滤掉不合法条目", () => {
-    const normalized = normalizeIndex({
-      books: [entryFor(), { id: "", mode: "pictureBook" }, null],
+    const textEntry = entryFor({
+      id: "story-1",
+      mode: "textOnly",
+      coverUrl: "",
+      zipUrl: undefined,
     });
-    expect(normalized.books).toHaveLength(1);
+    const normalized = normalizeIndex({
+      books: [
+        entryFor(),
+        textEntry,
+        { id: "", mode: "pictureBook" },
+        entryFor({ id: "no-zip", zipUrl: undefined }),
+        null,
+      ],
+    });
+    expect(normalized.books.map((item) => item.id)).toEqual(["book-1", "story-1"]);
     expect(normalizeIndex("oops")).toEqual({ books: [] });
   });
 });

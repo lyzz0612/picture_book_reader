@@ -1,8 +1,11 @@
 /**
- * StoryBloom R2 绘本索引 Worker。
+ * StoryBloom R2 书库索引 Worker。
  *
- * - 消费 Cloudflare Queue：R2 的 `<DIRECTORY>/<bookId>/book.json` 创建事件
- * - 增量更新 `<DIRECTORY>/index.json`（按 id upsert，重复消费幂等）
+ * - 消费 Cloudflare Queue：R2 的
+ *   `<DIRECTORY>/text-books/<bookId>/book.json`（文本故事）与
+ *   `<DIRECTORY>/pictures/<bookId>/book.json`（绘本）创建事件
+ * - 增量更新 `<DIRECTORY>/index.json`（按 id upsert，重复消费幂等），
+ *   文本故事产出 `textOnly` 条目，绘本产出 `pictureBook` 条目
  * - `POST /rebuild`（Bearer REBUILD_TOKEN）投递全量重建任务
  *
  * 所有 index.json 写入都发生在 Queue consumer 里，并把
@@ -16,8 +19,10 @@ import {
   normalizeIndex,
   parseBookKey,
   replaceEntries,
+  subdirectoryOf,
   upsertEntry,
   type BookJson,
+  type BookKind,
   type IndexEntry,
   type IndexFile,
 } from "./index-builder";
@@ -33,7 +38,10 @@ interface R2EventMessage {
 export interface Env {
   BOOKS: R2Bucket;
   BOOK_EVENTS: Queue<R2EventMessage | RebuildMessage>;
-  /** 例如 `picture-book/books`，必须与 R2 事件过滤前缀、App 索引 URL 一致。 */
+  /**
+   * 例如 `picture-book/books`，必须与 R2 事件过滤前缀、App 索引 URL 一致。
+   * 其下固定两个子目录：`text-books/`（文本故事）与 `pictures/`（绘本）。
+   */
   DIRECTORY: string;
   /** 例如 `https://r2.skyup.top`。 */
   PUBLIC_BASE_URL: string;
@@ -71,20 +79,13 @@ async function writeIndex(env: Env, index: IndexFile): Promise<void> {
 
 async function loadEntry(
   env: Env,
+  kind: BookKind,
   bookId: string,
 ): Promise<{ entry: IndexEntry } | { entry: null; reason: string }> {
-  const prefix = `${directoryOf(env)}/${bookId}`;
+  const prefix = `${directoryOf(env)}/${subdirectoryOf(kind)}/${bookId}`;
   const bookObject = await env.BOOKS.get(`${prefix}/book.json`);
   if (!bookObject) {
     return { entry: null, reason: "book.json 不存在" };
-  }
-
-  const [cover, zip] = await Promise.all([
-    env.BOOKS.head(`${prefix}/cover.webp`),
-    env.BOOKS.head(`${prefix}/images.zip`),
-  ]);
-  if (!cover || !zip) {
-    return { entry: null, reason: "缺少 cover.webp 或 images.zip" };
   }
 
   let book: BookJson;
@@ -94,13 +95,38 @@ async function loadEntry(
     return { entry: null, reason: "book.json 不是合法 JSON" };
   }
 
+  let coverFileName: string | undefined;
+  let sizeBytes: number;
+
+  if (kind === "pictureBook") {
+    const [cover, zip] = await Promise.all([
+      env.BOOKS.head(`${prefix}/cover.webp`),
+      env.BOOKS.head(`${prefix}/images.zip`),
+    ]);
+    if (!cover || !zip) {
+      return { entry: null, reason: "缺少 cover.webp 或 images.zip" };
+    }
+    coverFileName = "cover.webp";
+    sizeBytes = zip.size;
+  } else {
+    // 文字版不要求封面和图片包；有封面就带上，便于书架展示
+    const webpCover = await env.BOOKS.head(`${prefix}/cover.webp`);
+    const pngCover = webpCover
+      ? null
+      : await env.BOOKS.head(`${prefix}/cover.png`);
+    coverFileName = webpCover ? "cover.webp" : pngCover ? "cover.png" : undefined;
+    sizeBytes = bookObject.size;
+  }
+
   const entry = buildEntry({
     bookId,
+    kind,
     book,
     directory: env.DIRECTORY,
     publicBaseUrl: env.PUBLIC_BASE_URL,
     updatedAt: bookObject.uploaded.toISOString(),
-    sizeBytes: zip.size,
+    sizeBytes,
+    coverFileName,
   });
   if (!entry) {
     return { entry: null, reason: "book.json 缺少 pages" };
@@ -108,21 +134,25 @@ async function loadEntry(
   return { entry };
 }
 
-async function processBook(env: Env, bookId: string): Promise<void> {
-  const result = await loadEntry(env, bookId);
+async function processBook(
+  env: Env,
+  kind: BookKind,
+  bookId: string,
+): Promise<void> {
+  const result = await loadEntry(env, kind, bookId);
   if (!result.entry) {
-    console.warn(`[books-index] 跳过 ${bookId}: ${result.reason}`);
+    console.warn(`[books-index] 跳过 ${kind}/${bookId}: ${result.reason}`);
     return;
   }
 
   const index = await readIndex(env);
   await writeIndex(env, upsertEntry(index, result.entry));
-  console.log(`[books-index] 更新 ${bookId}`);
+  console.log(`[books-index] 更新 ${kind}/${bookId}`);
 }
 
 async function rebuild(env: Env): Promise<{ books: number; skipped: number }> {
   const directory = directoryOf(env);
-  const bookIds: string[] = [];
+  const books: { kind: BookKind; bookId: string }[] = [];
   let cursor: string | undefined;
 
   do {
@@ -131,21 +161,21 @@ async function rebuild(env: Env): Promise<{ books: number; skipped: number }> {
       ...(cursor ? { cursor } : {}),
     });
     for (const object of page.objects) {
-      const bookId = parseBookKey(object.key, directory);
-      if (bookId) bookIds.push(bookId);
+      const parsed = parseBookKey(object.key, directory);
+      if (parsed) books.push(parsed);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
 
   const entries: IndexEntry[] = [];
   let skipped = 0;
-  for (const bookId of bookIds) {
-    const result = await loadEntry(env, bookId);
+  for (const { kind, bookId } of books) {
+    const result = await loadEntry(env, kind, bookId);
     if (result.entry) {
       entries.push(result.entry);
     } else {
       skipped += 1;
-      console.warn(`[books-index] 重建跳过 ${bookId}: ${result.reason}`);
+      console.warn(`[books-index] 重建跳过 ${kind}/${bookId}: ${result.reason}`);
     }
   }
 
@@ -242,15 +272,15 @@ export default {
         }
 
         const key = extractObjectKey(message.body);
-        const bookId = key ? parseBookKey(key, env.DIRECTORY) : null;
-        if (!bookId) {
-          // 不是 `<directory>/<bookId>/book.json`，直接丢弃，避免无意义重试。
+        const parsed = key ? parseBookKey(key, env.DIRECTORY) : null;
+        if (!parsed) {
+          // 不是 `<directory>/{text-books,pictures}/<bookId>/book.json`，直接丢弃，避免无意义重试。
           console.warn(`[books-index] 忽略无关消息: ${key ?? "<unknown>"}`);
           message.ack();
           continue;
         }
 
-        await processBook(env, bookId);
+        await processBook(env, parsed.kind, parsed.bookId);
         message.ack();
       } catch (error) {
         console.error(`[books-index] 处理失败，稍后重试: ${String(error)}`);

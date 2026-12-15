@@ -33,9 +33,9 @@ class DownloadCancelledException implements Exception {
 
 /// 远端书库：拉 R2 索引、按需下载、解压、解析、落盘
 ///
-/// 支持两种包：
-/// - 文字版：单个 book JSON（字段与内置 meta.json 一致）
-/// - 绘本版：StoryBloom R2 阅读包（book.json + cover.webp + images.zip）
+/// 支持两种包（均由 Worker 索引，目录见 [AppConstants.booksIndexUrl]）：
+/// - 文字版：`text-books/<id>/book.json`，单个 JSON（字段与内置 meta.json 一致）
+/// - 绘本版：`pictures/<id>/` 阅读包（book.json + cover.webp + images.zip）
 class RemoteBookService {
   RemoteBookService._();
   static final RemoteBookService instance = RemoteBookService._();
@@ -50,18 +50,34 @@ class RemoteBookService {
   Directory? _rootDir;
 
   /// 索引所在目录（.../picture-book/books）
-  String get _indexDirUrl {
+  ///
+  /// 索引固定放在书库根目录，内容来自其下的 `text-books/` 与 `pictures/`。
+  String get _booksRootUrl {
     final url = AppConstants.booksIndexUrl;
     final index = url.lastIndexOf('/');
     return index > 0 ? url.substring(0, index) : url;
   }
 
   /// 书内相对路径的基地址（.../picture-book）
+  ///
+  /// 索引位于 `<书库根>/index.json`，所以基地址取书库根的上一级；
+  /// 书目里的相对路径按 `books/...` 书写（与内置书一致）。
+  /// 这里不依赖目录名恰好是 `books`，换目录时无需再改推导逻辑。
   String get _contentBaseUrl {
-    final dir = _indexDirUrl;
-    return dir.endsWith('/books')
-        ? dir.substring(0, dir.length - '/books'.length)
-        : dir;
+    final uri = Uri.parse(_booksRootUrl);
+    final segments =
+        uri.pathSegments.where((segment) => segment.isNotEmpty).toList();
+    if (segments.length < 2) return _booksRootUrl;
+    final parent = segments.take(segments.length - 1).join('/');
+    return '${uri.origin}/$parent';
+  }
+
+  /// 单本书自己的目录（.../text-books/<id>），用于解析包内相对图片
+  String _bookBaseUrl(String bookUrl) {
+    final uri = Uri.parse(bookUrl);
+    final slash = uri.path.lastIndexOf('/');
+    if (slash < 0) return bookUrl;
+    return '${uri.origin}${uri.path.substring(0, slash)}';
   }
 
   Future<Directory> _ensureRootDir() async {
@@ -207,8 +223,9 @@ class RemoteBookService {
     void Function(int, int)? onProgress,
     DownloadCancelToken? cancelToken,
   ) async {
+    final bookUrl = entry.bookUrl!;
     final bytes = await _downloadBytes(
-      entry.bookUrl!,
+      bookUrl,
       onProgress: onProgress,
       cancelToken: cancelToken,
     );
@@ -218,19 +235,32 @@ class RemoteBookService {
     if (title is! String || title.trim().isEmpty) {
       json['title'] = entry.title;
     }
+    // 索引已确定模式/分类/时长，书目缺这些字段时补齐，避免打开时解析失败
+    json['mode'] ??= entry.mode.name;
+    json['estimatedMinutes'] ??= entry.estimatedMinutes;
+    json['category'] ??= entry.category?.name;
 
-    await _localizeAssets(json, dir, cancelToken);
+    await _localizeAssets(
+      json,
+      dir,
+      cancelToken,
+      bookBaseUrl: _bookBaseUrl(bookUrl),
+    );
 
     await File('${dir.path}/$_metaFileName')
         .writeAsString(const JsonEncoder.withIndent('  ').convert(json));
   }
 
   /// 把 book JSON 里的 asset 相对路径换成下载后的本地绝对路径
+  ///
+  /// 相对路径以 `books/` 开头时按书库基地址解析（与内置书一致），
+  /// 否则按这本书自己的目录解析（`text-books/<id>/cover.webp` 这种写法）。
   Future<void> _localizeAssets(
     Map<String, dynamic> json,
     Directory dir,
-    DownloadCancelToken? cancelToken,
-  ) async {
+    DownloadCancelToken? cancelToken, {
+    required String bookBaseUrl,
+  }) async {
     Future<void> localizeKey(Map<String, dynamic> target, String key) async {
       final value = target[key];
       if (value is! String || value.isEmpty) return;
@@ -239,11 +269,14 @@ class RemoteBookService {
           value.startsWith('/')) {
         return;
       }
-      final local = await _downloadRelativeAsset(value, dir, cancelToken);
+      final url = value.startsWith('books/')
+          ? '$_contentBaseUrl/$value'
+          : '$bookBaseUrl/$value';
+      final local = await _downloadRelativeAsset(value, url, dir, cancelToken);
       if (local != null) {
         target[key] = local.path;
       } else {
-        target[key] = '$_contentBaseUrl/$value';
+        target[key] = url;
       }
     }
 
@@ -260,12 +293,13 @@ class RemoteBookService {
 
   Future<File?> _downloadRelativeAsset(
     String relativePath,
+    String url,
     Directory dir,
     DownloadCancelToken? cancelToken,
   ) async {
     try {
       final bytes = await _downloadBytes(
-        '$_contentBaseUrl/$relativePath',
+        url,
         cancelToken: cancelToken,
       );
       final target = File(

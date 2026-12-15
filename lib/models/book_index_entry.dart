@@ -29,10 +29,10 @@ class BookIndexEntry {
   /// 内置书为 assets 相对路径；已下载书为本地绝对路径；远端书为 null
   final String? metaPath;
 
-  /// 书目的 JSON 地址（文字版 meta.json / 绘本版 book.json）
+  /// 书目 JSON 地址（文字版 / 绘本版的 book.json）
   final String? bookUrl;
 
-  /// 绘本版内页图片 ZIP（StoryBloom R2 阅读包的 images.zip）
+  /// 绘本版内页图片 ZIP（`pictures/<id>/images.zip`）；文字版为 null
   final String? zipUrl;
 
   final int? sizeBytes;
@@ -75,7 +75,8 @@ class BookIndexEntry {
 
   /// 来自 R2 的 `index.json`（由 `worker/` 生成），字段缺失时尽量降级而不是整条丢弃
   ///
-  /// 绘本版条目同时带 `bookUrl` 和 `zipUrl`；只有 `metaPath` 的旧条目
+  /// 绘本版条目同时带 `bookUrl` 和 `zipUrl`；文字版条目只有 `bookUrl`
+  /// （书库的 `text-books/` 子目录）。只有 `metaPath` 的旧条目
   /// 仍按 [contentBaseUrl] 拼成远端地址。
   static BookIndexEntry? tryFromRemoteJson(
     Map<String, dynamic> json, {
