@@ -1,0 +1,205 @@
+name: Migrate Text Books to R2
+
+# 一次性文本故事迁移（手动触发）。
+#
+# 来源：assets/books/book_003 ~ book_041 共 39 本纯文本绘本（book_002 不存在），
+#       每本含 meta.json + cover.png。
+# 目标：R2 picture-book/books/text-books/<bookId>/book.json（meta.json 改名，内容不变）
+#       与 .../cover.png。
+#
+# 约定：picture-book/books 由 Worker 的 DIRECTORY、App 的 BOOKS_INDEX_URL 与 R2 事件前缀
+#       三处共同约定；本 workflow 只在其下新增 text-books/ 子树，改动目录时必须三处同步。
+#
+# 幂等与边界：只用 PUT 覆盖目标对象，重复执行结果一致；不删除任何对象，
+#             不写 pictures/ 或 text-books 以外的 key。
+#
+# 凭据：按本仓库 GitHub OIDC 身份从 Secret Gate 拉取 cf 组（含 cf/r2），
+#       不新增长期密钥；日志只输出对象 key、字节数与摘要，不打印密钥值。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: migrate-text-books
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    env:
+      BOOKS_KEY_PREFIX: picture-book/books/text-books
+      FIRST_BOOK: '3'
+      LAST_BOOK: '41'
+      EXPECTED_BOOKS: '39'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Cloudflare secrets
+        uses: lyzz0612/shared-workflows/fetch-secrets@v1
+        with:
+          group: cf
+
+      - name: Validate source books
+        run: |
+          set -euo pipefail
+          count=0
+          for n in $(seq "$FIRST_BOOK" "$LAST_BOOK"); do
+            id=$(printf 'book_%03d' "$n")
+            dir="assets/books/$id"
+            for f in meta.json cover.png; do
+              if [ ! -f "$dir/$f" ]; then
+                echo "::error::缺少 $dir/$f"
+                exit 1
+              fi
+            done
+            if ! jq -e --arg id "$id" \
+              '.id == $id and .mode == "textOnly" and (.pages | type == "array" and length > 0)' \
+              "$dir/meta.json" > /dev/null; then
+              echo "::error::$dir/meta.json 的 id/mode/pages 不符合纯文本绘本预期"
+              exit 1
+            fi
+            count=$((count + 1))
+          done
+          if [ "$count" -ne "$EXPECTED_BOOKS" ]; then
+            echo "::error::来源数量 $count 与预期 $EXPECTED_BOOKS 不一致"
+            exit 1
+          fi
+          echo "来源校验通过：$count 本（book_003 ~ book_041）"
+
+      - name: Resolve R2 configuration
+        id: r2
+        # access_key_id / secret_access_key / bucket 来自 Secret Gate 的 cf/r2；
+        # 优先使用 cf/r2 的 endpoint，缺省时用 cf/user 的 account_id 推导标准 R2 endpoint。
+        run: |
+          set -euo pipefail
+          : "${CF_R2_ACCESS_KEY_ID:?Secret Gate 未导出 cf/r2/access_key_id——检查 cf/r2 授权}"
+          : "${CF_R2_SECRET_ACCESS_KEY:?Secret Gate 未导出 cf/r2/secret_access_key——检查 cf/r2 授权}"
+          : "${CF_R2_BUCKET:?Secret Gate 未导出 cf/r2/bucket——检查 cf/r2 授权}"
+          endpoint="${CF_R2_ENDPOINT:-}"
+          if [ -z "$endpoint" ]; then
+            : "${CF_USER_ACCOUNT_ID:?缺少 cf/user/account_id，无法推导 R2 endpoint}"
+            endpoint="https://${CF_USER_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          fi
+          aws configure set aws_access_key_id "$CF_R2_ACCESS_KEY_ID"
+          aws configure set aws_secret_access_key "$CF_R2_SECRET_ACCESS_KEY"
+          aws configure set region auto
+          echo "endpoint=$endpoint" >> "$GITHUB_OUTPUT"
+          echo "bucket=$CF_R2_BUCKET" >> "$GITHUB_OUTPUT"
+          echo "R2 配置就绪：bucket=${CF_R2_BUCKET}，endpoint 已解析（凭据来自 Secret Gate，未打印）"
+
+      - name: Upload text books
+        id: upload
+        env:
+          R2_ENDPOINT: ${{ steps.r2.outputs.endpoint }}
+          R2_BUCKET: ${{ steps.r2.outputs.bucket }}
+        run: |
+          set -euo pipefail
+          local_names=(meta.json cover.png)
+          remote_names=(book.json cover.png)
+          content_types=(application/json image/png)
+
+          uploaded=0
+          for n in $(seq "$FIRST_BOOK" "$LAST_BOOK"); do
+            id=$(printf 'book_%03d' "$n")
+            src="assets/books/$id"
+            for i in "${!local_names[@]}"; do
+              local_name="${local_names[$i]}"
+              remote_name="${remote_names[$i]}"
+              content_type="${content_types[$i]}"
+              key="${BOOKS_KEY_PREFIX}/${id}/${remote_name}"
+              aws s3 cp "$src/$local_name" "s3://${R2_BUCKET}/${key}" \
+                --endpoint-url "$R2_ENDPOINT" \
+                --content-type "$content_type" \
+                --checksum-algorithm SHA256 \
+                --only-show-errors \
+                --no-progress
+              uploaded=$((uploaded + 1))
+              printf '✓ %s（%s bytes）\n' "$key" "$(stat -c%s "$src/$local_name")"
+            done
+          done
+
+          expected=$((EXPECTED_BOOKS * 2))
+          if [ "$uploaded" -ne "$expected" ]; then
+            echo "::error::上传数量 $uploaded 与预期 $expected 不一致"
+            exit 1
+          fi
+          echo "共上传 $uploaded 个对象（$EXPECTED_BOOKS 本 × 2 文件）"
+          echo "uploaded=$uploaded" >> "$GITHUB_OUTPUT"
+
+      - name: Verify sampled objects
+        # 抽查首尾两本：不仅确认对象存在，还比对内容 sha256、字节数与 Content-Type。
+        env:
+          R2_ENDPOINT: ${{ steps.r2.outputs.endpoint }}
+          R2_BUCKET: ${{ steps.r2.outputs.bucket }}
+        run: |
+          set -euo pipefail
+          tmpdir=$(mktemp -d)
+          verified=0
+          for id in book_003 book_041; do
+            for pair in "meta.json:book.json:application/json" "cover.png:cover.png:image/png"; do
+              local_name="${pair%%:*}"
+              rest="${pair#*:}"
+              remote_name="${rest%%:*}"
+              expected_type="${rest##*:}"
+              key="${BOOKS_KEY_PREFIX}/${id}/${remote_name}"
+
+              target="$tmpdir/${id}_${remote_name}"
+              aws s3 cp "s3://${R2_BUCKET}/${key}" "$target" \
+                --endpoint-url "$R2_ENDPOINT" \
+                --only-show-errors \
+                --no-progress
+
+              local_sum=$(sha256sum "assets/books/$id/$local_name" | awk '{print $1}')
+              remote_sum=$(sha256sum "$target" | awk '{print $1}')
+              if [ "$local_sum" != "$remote_sum" ]; then
+                echo "::error::$key 内容不一致（本地 $local_sum ≠ 远端 $remote_sum）"
+                exit 1
+              fi
+
+              remote_size=$(stat -c%s "$target")
+              expected_size=$(stat -c%s "assets/books/$id/$local_name")
+              if [ "$remote_size" -ne "$expected_size" ]; then
+                echo "::error::$key 大小不一致（本地 $expected_size ≠ 远端 $remote_size）"
+                exit 1
+              fi
+
+              remote_type=$(aws s3api head-object \
+                --bucket "$R2_BUCKET" \
+                --key "$key" \
+                --endpoint-url "$R2_ENDPOINT" \
+                --query 'ContentType' \
+                --output text)
+              if [ "$remote_type" != "$expected_type" ]; then
+                echo "::error::$key 的 Content-Type 为 $remote_type，预期 $expected_type"
+                exit 1
+              fi
+
+              if [ "$remote_name" = "book.json" ]; then
+                if ! jq -e --arg id "$id" '.id == $id and (.pages | length > 0)' "$target" > /dev/null; then
+                  echo "::error::$key 不是合法的 book.json（id/pages 校验失败）"
+                  exit 1
+                fi
+              fi
+
+              echo "✓ $key 存在且内容一致（sha256=$remote_sum，size=$remote_size，type=$remote_type）"
+              verified=$((verified + 1))
+            done
+          done
+          echo "抽查通过：$verified 个对象"
+
+      - name: Write summary
+        env:
+          UPLOADED: ${{ steps.upload.outputs.uploaded }}
+        run: |
+          {
+            echo "## 文本绘本迁移"
+            echo ""
+            echo "- 来源：\`assets/books/book_003\` ~ \`book_041\`，共 39 本"
+            echo "- 目标前缀：\`${BOOKS_KEY_PREFIX}/<bookId>/\`（meta.json → book.json，内容不变）"
+            echo "- 上传对象：${UPLOADED} 个（仅 PUT 覆盖，未删除任何对象）"
+            echo "- 抽查：book_003 / book_041 的 book.json 与 cover.png 的 sha256、大小、Content-Type 均与本地一致"
+          } >> "$GITHUB_STEP_SUMMARY"
