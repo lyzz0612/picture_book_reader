@@ -1,0 +1,98 @@
+name: Deploy Books Index Worker
+
+# 自动发布 worker/ 到 Cloudflare Workers。
+#
+# 密钥不落仓库：按本仓库的 GitHub OIDC 身份从 Secret Gate 拉取 cf 组：
+#   cf/user/api_token       → CF_USER_API_TOKEN      （wrangler 部署用）
+#   cf/user/account_id      → CF_USER_ACCOUNT_ID
+#   cf/r2/bucket            → CF_R2_BUCKET          （R2 binding）
+#   cf/r2/public_base_url   → CF_R2_PUBLIC_BASE_URL （索引里的绝对 URL 前缀）
+#
+# 首次接入遵循 shared-workflows 的「两跑节奏」：
+# 首跑可能因 gate 未覆盖本仓库 / 未授权 cf 组而失败，按报错去 gate 后台配置后重跑。
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'worker/**'
+      - '.github/workflows/deploy_worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-worker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Cloudflare secrets
+        uses: lyzz0612/shared-workflows/fetch-secrets@v1
+        with:
+          group: cf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Render deployment config
+        # bucket / PUBLIC_BASE_URL 来自 Secret Gate，避免把实际值写进仓库。
+        run: |
+          set -euo pipefail
+          bucket="${CF_R2_BUCKET:-}"
+          public_base_url="${CF_R2_PUBLIC_BASE_URL:-}"
+          if [ -z "$bucket" ]; then
+            echo "::error::CF_R2_BUCKET 为空：检查 Secret Gate 是否给本仓库授予 cf/r2"
+            exit 1
+          fi
+          if [ -z "$public_base_url" ]; then
+            echo "::error::CF_R2_PUBLIC_BASE_URL 为空：检查 Secret Gate 是否给本仓库授予 cf/r2"
+            exit 1
+          fi
+          base="${public_base_url%/}"
+          sed -i "s|^bucket_name = .*|bucket_name = \"${bucket}\"|" wrangler.toml
+          sed -i "s|^PUBLIC_BASE_URL = .*|PUBLIC_BASE_URL = \"${base}\"|" wrangler.toml
+          echo "已渲染 wrangler.toml：bucket 与 PUBLIC_BASE_URL 来自 Secret Gate"
+
+      - name: Ensure Queue exists
+        # R2 事件与全量重建都走同一个队列，部署前先保证它存在。
+        run: |
+          set -euo pipefail
+          export CLOUDFLARE_API_TOKEN="${CF_USER_API_TOKEN:?CF_USER_API_TOKEN 为空}"
+          export CLOUDFLARE_ACCOUNT_ID="${CF_USER_ACCOUNT_ID:?CF_USER_ACCOUNT_ID 为空}"
+          existing=$(curl -sS --max-time 20 \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/queues?per_page=100" \
+            | jq -r '.result[]?.queue_name // empty')
+          if grep -qx 'storybloom-book-events' <<<"$existing"; then
+            echo "queue storybloom-book-events 已存在"
+          else
+            npx wrangler queues create storybloom-book-events
+          fi
+
+      - name: Deploy Worker
+        run: |
+          set -euo pipefail
+          export CLOUDFLARE_API_TOKEN="${CF_USER_API_TOKEN:?CF_USER_API_TOKEN 为空}"
+          export CLOUDFLARE_ACCOUNT_ID="${CF_USER_ACCOUNT_ID:?CF_USER_ACCOUNT_ID 为空}"
+          npx wrangler deploy

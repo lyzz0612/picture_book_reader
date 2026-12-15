@@ -2,7 +2,10 @@
 #
 # 部署前准备：
 # 1. 把下面的 bucket_name 换成实际存放绘本目录的 R2 bucket。
+#    走 GitHub Actions 时由 .github/workflows/deploy_worker.yml 用 Secret Gate
+#    的 cf/r2/bucket 覆盖，本地部署才需要手动改。
 # 2. 创建队列：wrangler queues create storybloom-book-events
+#    （deploy_worker.yml 会自动确保队列存在）
 # 3. 配置全量重建 token：wrangler secret put REBUILD_TOKEN
 # 4. 在 R2 控制台给该 bucket 配置事件通知（只能匹配 book.json）：
 #      事件类型：object-create
@@ -23,7 +26,8 @@ compatibility_date = "2026-12-01"
 
 [[r2_buckets]]
 binding = "BOOKS"
-# 替换成实际存放 <DIRECTORY> 的 bucket 名称（这里只是语法合法的占位值）。
+# 本地部署时替换成实际 bucket；GitHub Actions 会用 Secret Gate 的
+# cf/r2/bucket 覆盖这一行。这里只是语法合法的占位值。
 bucket_name = "storybloom-books"
 
 [[queues.producers]]
