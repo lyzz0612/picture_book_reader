@@ -1,3 +1,4 @@
+import 'json_value.dart';
 import 'page.dart';
 
 /// 阅读模式
@@ -5,14 +6,14 @@ enum BookMode {
   textOnly, // 文字版
   pictureBook; // 绘本版
 
-  static BookMode fromString(String s) {
+  static BookMode? tryFromString(String? s) {
     switch (s) {
       case 'textOnly':
         return BookMode.textOnly;
       case 'pictureBook':
         return BookMode.pictureBook;
       default:
-        throw ArgumentError('Unknown BookMode: $s');
+        return null;
     }
   }
 }
@@ -26,7 +27,7 @@ enum BookCategory {
   lifeHabit, // 生活习惯
   sceneExperience; // 场景体验
 
-  static BookCategory fromString(String s) {
+  static BookCategory? tryFromString(String? s) {
     switch (s) {
       case 'animal':
         return BookCategory.animal;
@@ -41,7 +42,7 @@ enum BookCategory {
       case 'sceneExperience':
         return BookCategory.sceneExperience;
       default:
-        throw ArgumentError('Unknown BookCategory: $s');
+        return null;
     }
   }
 
@@ -76,19 +77,29 @@ class Book {
     this.category,
   });
 
+  /// 读物JSON 解析：字段缺失时尽量降级（封面为空、页/段为空）而不是抛异常
   factory Book.fromJson(Map<String, dynamic> json) {
+    final pages = <Page>[];
+    final rawPages = json['pages'];
+    if (rawPages is List) {
+      for (var i = 0; i < rawPages.length; i++) {
+        final raw = jsonMap(rawPages[i]);
+        if (raw == null) continue;
+        pages.add(Page.fromJson(raw, index: i));
+      }
+    }
+    final mode = BookMode.tryFromString(jsonString(json['mode'])) ??
+        (pages.any((page) => page.imagePath != null)
+            ? BookMode.pictureBook
+            : BookMode.textOnly);
     return Book(
-      id: json['id'] as String,
-      title: json['title'] as String,
-      coverPath: (json['coverPath'] as String?) ?? '',
-      mode: BookMode.fromString(json['mode'] as String),
-      pages: (json['pages'] as List)
-          .map((e) => Page.fromJson(e as Map<String, dynamic>))
-          .toList(),
-      estimatedMinutes: json['estimatedMinutes'] as int?,
-      category: (json['category'] as String?) != null
-          ? BookCategory.fromString(json['category'] as String)
-          : null,
+      id: jsonString(json['id']) ?? '',
+      title: jsonString(json['title']) ?? '未命名',
+      coverPath: jsonString(json['coverPath']) ?? '',
+      mode: mode,
+      pages: pages,
+      estimatedMinutes: jsonInt(json['estimatedMinutes']),
+      category: BookCategory.tryFromString(jsonString(json['category'])),
     );
   }
 }

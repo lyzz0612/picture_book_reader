@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import '../core/constants.dart';
 import '../models/book.dart';
 import '../models/book_index_entry.dart';
+import '../models/json_value.dart';
 
 class BookPackageException implements Exception {
   final String message;
@@ -33,9 +34,10 @@ class DownloadCancelledException implements Exception {
 
 /// 远端书库：拉 R2 索引、按需下载、解压、解析、落盘
 ///
-/// 支持两种包（均由 Worker 索引，目录见 [AppConstants.booksIndexUrl]）：
+/// 支持三种包（均由 Worker 索引，目录见 [AppConstants.booksIndexUrl]）：
 /// - 文字版：`text-books/<id>/book.json`，单个 JSON（字段与内置 meta.json 一致）
-/// - 绘本版：`pictures/<id>/` 阅读包（book.json + cover.webp + images.zip）
+/// - 绘本版（zip）：`pictures/<id>/` 阅读包（book.json + cover.webp + images.zip）
+/// - 绘本版（images）：`pictures/<id>/` 只有 book.json + cover.webp + 逐页图片
 class RemoteBookService {
   RemoteBookService._();
   static final RemoteBookService instance = RemoteBookService._();
@@ -138,14 +140,20 @@ class RemoteBookService {
       final metaFile = File('${entity.path}/$_metaFileName');
       if (!await metaFile.exists()) continue;
       try {
-        final json =
-            jsonDecode(await metaFile.readAsString()) as Map<String, dynamic>;
+        final decoded = jsonDecode(await metaFile.readAsString());
+        final json = jsonMap(decoded);
+        if (json == null) continue;
+        if (!_isMetaUsable(json)) {
+          debugPrint('[Books] 跳过不可用的本地书 ${entity.path}');
+          continue;
+        }
         final source = await _readSourceFile(entity);
-        entries.add(BookIndexEntry.fromLocalMeta(
+        final entry = BookIndexEntry.tryFromLocalMeta(
           json,
           metaPath: metaFile.path,
-          updatedAt: source?['updatedAt'] as String?,
-        ));
+          updatedAt: jsonString(source?['updatedAt']),
+        );
+        if (entry != null) entries.add(entry);
       } catch (err) {
         debugPrint('[Books] 跳过损坏的本地书 ${entity.path}: $err');
       }
@@ -157,10 +165,27 @@ class RemoteBookService {
     final file = File('${dir.path}/$_sourceFileName');
     if (!await file.exists()) return null;
     try {
-      return jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      return jsonMap(jsonDecode(await file.readAsString()));
     } catch (_) {
       return null;
     }
+  }
+
+  /// 本地 meta 是否可用
+  ///
+  /// 旧版本会把 images 格式的 book.json 原样落盘：页里只有 text，既没有
+  /// `imagePath` 也没有 `segments`，打开是空白绘本。这种缓存按「未下载」处理，
+  /// 让书架重新走逐图下载。
+  bool _isMetaUsable(Map<String, dynamic> json) {
+    if (jsonString(json['mode']) != BookMode.pictureBook.name) return true;
+    final pages = json['pages'];
+    if (pages is! List || pages.isEmpty) return false;
+    for (final page in pages.whereType<Map>()) {
+      if (jsonString(page['imagePath']) != null) return true;
+      final segments = page['segments'];
+      if (segments is List && segments.isNotEmpty) return true;
+    }
+    return false;
   }
 
   /// 下载并落盘一本书；完成后书会出现在 [listLocalEntries] 里
@@ -176,10 +201,13 @@ class RemoteBookService {
     await dir.create(recursive: true);
 
     try {
-      if (entry.mode == BookMode.pictureBook &&
-          entry.bookUrl != null &&
-          entry.zipUrl != null) {
-        await _downloadStorybloomBook(entry, dir, onProgress, cancelToken);
+      if (entry.bookUrl != null && entry.mode == BookMode.pictureBook) {
+        // 绘本版：有 zipUrl 走 images.zip，没有则按 pages[].image 逐图下载
+        if (entry.zipUrl != null) {
+          await _downloadStorybloomBook(entry, dir, onProgress, cancelToken);
+        } else {
+          await _downloadImagesBook(entry, dir, onProgress, cancelToken);
+        }
       } else if (entry.bookUrl != null) {
         await _downloadBookJson(entry, dir, onProgress, cancelToken);
       } else if (entry.zipUrl != null) {
@@ -205,7 +233,14 @@ class RemoteBookService {
 
   Future<bool> isDownloaded(String id) async {
     final dir = await _bookDir(id);
-    return File('${dir.path}/$_metaFileName').exists();
+    final metaFile = File('${dir.path}/$_metaFileName');
+    if (!await metaFile.exists()) return false;
+    try {
+      final json = jsonMap(jsonDecode(await metaFile.readAsString()));
+      return json != null && _isMetaUsable(json);
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<String> loadLocalMetaRaw(BookIndexEntry entry) async {
@@ -229,7 +264,11 @@ class RemoteBookService {
       onProgress: onProgress,
       cancelToken: cancelToken,
     );
-    final json = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final decoded = jsonDecode(utf8.decode(bytes));
+    if (decoded is! Map) {
+      throw BookPackageException('book.json 格式不正确');
+    }
+    final json = Map<String, dynamic>.from(decoded);
     json['id'] = entry.id;
     final title = json['title'];
     if (title is! String || title.trim().isEmpty) {
@@ -262,22 +301,16 @@ class RemoteBookService {
     required String bookBaseUrl,
   }) async {
     Future<void> localizeKey(Map<String, dynamic> target, String key) async {
-      final value = target[key];
-      if (value is! String || value.isEmpty) return;
+      final value = jsonString(target[key]);
+      if (value == null) return;
       if (value.startsWith('http://') ||
           value.startsWith('https://') ||
           value.startsWith('/')) {
         return;
       }
-      final url = value.startsWith('books/')
-          ? '$_contentBaseUrl/$value'
-          : '$bookBaseUrl/$value';
-      final local = await _downloadRelativeAsset(value, url, dir, cancelToken);
-      if (local != null) {
-        target[key] = local.path;
-      } else {
-        target[key] = url;
-      }
+      final urls = _candidateAssetUrls(value, bookBaseUrl);
+      final local = await _downloadRelativeAsset(value, urls, dir, cancelToken);
+      target[key] = local?.path ?? urls.first;
     }
 
     await localizeKey(json, 'coverPath');
@@ -291,29 +324,46 @@ class RemoteBookService {
     }
   }
 
+  /// 书目里的相对路径可能相对书库根（`books/...`），也可能相对这本书自己的
+  /// 目录（`cover.png`）。逐个候选地址尝试，避免写法差异导致封面/内页图丢失。
+  List<String> _candidateAssetUrls(String relativePath, String bookBaseUrl) {
+    final urls = <String>[];
+    if (relativePath.startsWith('books/')) {
+      urls.add('$_contentBaseUrl/$relativePath');
+    }
+    urls.add('$bookBaseUrl/$relativePath');
+    final baseNameUrl = '$bookBaseUrl/${relativePath.split('/').last}';
+    if (!urls.contains(baseNameUrl)) urls.add(baseNameUrl);
+    return urls;
+  }
+
   Future<File?> _downloadRelativeAsset(
     String relativePath,
-    String url,
+    List<String> urls,
     Directory dir,
     DownloadCancelToken? cancelToken,
   ) async {
-    try {
-      final bytes = await _downloadBytes(
-        url,
-        cancelToken: cancelToken,
-      );
-      final target = File(
-        '${dir.path}/$_imagesDirName/${relativePath.split('/').last}',
-      );
-      await target.parent.create(recursive: true);
-      await target.writeAsBytes(bytes);
-      return target;
-    } on DownloadCancelledException {
-      rethrow;
-    } catch (err) {
-      debugPrint('[Books] 封面下载失败，退回远端地址: $relativePath ($err)');
-      return null;
+    Object? lastError;
+    for (final url in urls) {
+      try {
+        final bytes = await _downloadBytes(
+          url,
+          cancelToken: cancelToken,
+        );
+        final target = File(
+          '${dir.path}/$_imagesDirName/${relativePath.split('/').last}',
+        );
+        await target.parent.create(recursive: true);
+        await target.writeAsBytes(bytes);
+        return target;
+      } on DownloadCancelledException {
+        rethrow;
+      } catch (err) {
+        lastError = err;
+      }
     }
+    debugPrint('[Books] 图片下载失败，退回远端地址: $relativePath ($lastError)');
+    return null;
   }
 
   /// 绘本版：StoryBloom R2 阅读包（book.json + cover.webp + images.zip）
@@ -463,6 +513,167 @@ class RemoteBookService {
     };
     await File('${dir.path}/$_metaFileName')
         .writeAsString(const JsonEncoder.withIndent('  ').convert(meta));
+  }
+
+  /// 绘本版（images 格式）：book.json 只给出逐页图片名，没有 images.zip
+  ///
+  /// 拉 `book.json`、封面，再按 `pages[].image` 逐张下载到 `images/`；
+  /// 生成的 meta.json 与 zip 分支保持一致（`imagePath` + `segments`）。
+  /// 单张图缺失只跳过该页，不整本失败；累计体积仍受
+  /// [AppConstants.maxBookPackageBytes] 约束。
+  Future<void> _downloadImagesBook(
+    BookIndexEntry entry,
+    Directory dir,
+    void Function(int, int)? onProgress,
+    DownloadCancelToken? cancelToken,
+  ) async {
+    final bookUrl = entry.bookUrl!;
+    final bookBytes = await _downloadBytes(
+      bookUrl,
+      cancelToken: cancelToken,
+    );
+    final decoded = jsonDecode(utf8.decode(bookBytes));
+    if (decoded is! Map) {
+      throw BookPackageException('book.json 格式不正确');
+    }
+    final book = Map<String, dynamic>.from(decoded);
+
+    final rawPages = book['pages'];
+    if (rawPages is! List || rawPages.isEmpty) {
+      throw BookPackageException('book.json 里没有页面');
+    }
+
+    final title = _nonEmptyString(book['title']) ?? entry.title;
+    final coverName = _nonEmptyString(book['cover']);
+
+    String? coverPath;
+    final coverUrl = _resolveCoverUrl(entry, coverName);
+    if (coverUrl != null) {
+      try {
+        final coverBytes = await _downloadBytes(
+          coverUrl,
+          cancelToken: cancelToken,
+        );
+        final coverFile = File(
+          '${dir.path}/${_coverFileName(coverName, coverUrl)}',
+        );
+        await coverFile.writeAsBytes(coverBytes);
+        coverPath = coverFile.path;
+      } on DownloadCancelledException {
+        rethrow;
+      } catch (err) {
+        debugPrint('[Books] 封面下载失败，改用第一页图片: $err');
+      }
+    }
+
+    final indexedPages = rawPages.whereType<Map>().toList();
+    final orderedPages = <({int number, Map page})>[
+      for (var index = 0; index < indexedPages.length; index++)
+        (
+          number: _pageNumber(indexedPages[index]) ?? index + 1,
+          page: indexedPages[index],
+        ),
+    ]..sort((left, right) => left.number.compareTo(right.number));
+
+    final imageDir = Directory('${dir.path}/$_imagesDirName');
+    await imageDir.create(recursive: true);
+
+    final pages = <Map<String, dynamic>>[];
+    var totalChars = 0;
+    var totalBytes = 0;
+    String? firstImagePath;
+
+    for (var index = 0; index < orderedPages.length; index++) {
+      final raw = orderedPages[index].page;
+      final pageNumber = orderedPages[index].number;
+      final text = _pageText(raw);
+      final imageName =
+          _nonEmptyString(raw['image']) ?? _nonEmptyString(raw['imagePath']);
+
+      String? imagePath;
+      if (imageName != null) {
+        final bytes = await _tryDownloadImage(
+          _resolveRelativeUrl(bookUrl, imageName),
+          imageName,
+          cancelToken,
+        );
+        if (bytes != null) {
+          totalBytes += bytes.length;
+          if (totalBytes > AppConstants.maxBookPackageBytes) {
+            throw BookPackageException('图片累计体积超出限制');
+          }
+          final file = File(
+            '${imageDir.path}/${_safeSegment(imageName.split('/').last)}',
+          );
+          await file.writeAsBytes(bytes);
+          imagePath = file.path;
+          firstImagePath ??= imagePath;
+        }
+      }
+
+      if (text.isEmpty && imagePath == null) {
+        onProgress?.call(index + 1, orderedPages.length);
+        continue;
+      }
+      totalChars += text.length;
+      pages.add({
+        'id': 'p$pageNumber',
+        'imagePath': imagePath,
+        'segments': text.isEmpty
+            ? const <Map<String, dynamic>>[]
+            : <Map<String, dynamic>>[
+                {'id': 's$pageNumber', 'text': text},
+              ],
+      });
+      onProgress?.call(index + 1, orderedPages.length);
+    }
+
+    if (pages.isEmpty) {
+      throw BookPackageException('book.json 解析后没有任何页面');
+    }
+
+    final meta = {
+      'id': entry.id,
+      'title': title,
+      'coverPath': coverPath ?? firstImagePath ?? '',
+      'mode': 'pictureBook',
+      'estimatedMinutes': entry.estimatedMinutes ??
+          (totalChars / 300).ceil().clamp(1, 60).toInt(),
+      'pages': pages,
+    };
+    await File('${dir.path}/$_metaFileName')
+        .writeAsString(const JsonEncoder.withIndent('  ').convert(meta));
+  }
+
+  /// 单张内页图下载：失败只记日志并返回 null，让调用方跳过这一页
+  Future<Uint8List?> _tryDownloadImage(
+    String url,
+    String imageName,
+    DownloadCancelToken? cancelToken,
+  ) async {
+    try {
+      return await _downloadBytes(url, cancelToken: cancelToken);
+    } on DownloadCancelledException {
+      rethrow;
+    } catch (err) {
+      debugPrint('[Books] 页面图片下载失败，跳过: $imageName ($err)');
+      return null;
+    }
+  }
+
+  /// 页面正文：优先 `text`，兼容旧数据里按段存放的 `segments`
+  String _pageText(Map page) {
+    final direct = _nonEmptyString(page['text']);
+    if (direct != null) return direct;
+    final segments = page['segments'];
+    if (segments is! List) return '';
+    final buffer = StringBuffer();
+    for (final segment in segments) {
+      if (segment is! Map) continue;
+      final text = _nonEmptyString(segment['text']);
+      if (text != null) buffer.write(text);
+    }
+    return buffer.toString();
   }
 
   String? _resolveCoverUrl(BookIndexEntry entry, String? coverName) {

@@ -1,3 +1,4 @@
+import 'json_value.dart';
 import 'text_segment.dart';
 
 /// 页面（绘本版：一张图 + 多段文字；文字版：纯多段文字）
@@ -12,13 +13,22 @@ class Page {
     required this.segments,
   });
 
-  factory Page.fromJson(Map<String, dynamic> json) {
+  /// [index] 用于在书页缺少 id 时生成稳定兜底 id（`p1`、`p2`…）
+  factory Page.fromJson(Map<String, dynamic> json, {int index = 0}) {
+    final segments = <TextSegment>[];
+    final rawSegments = json['segments'];
+    if (rawSegments is List) {
+      for (var i = 0; i < rawSegments.length; i++) {
+        final raw = jsonMap(rawSegments[i]);
+        if (raw == null) continue;
+        final segment = TextSegment.tryFromJson(raw, fallbackId: 's${i + 1}');
+        if (segment != null) segments.add(segment);
+      }
+    }
     return Page(
-      id: json['id'] as String,
-      imagePath: json['imagePath'] as String?,
-      segments: (json['segments'] as List)
-          .map((e) => TextSegment.fromJson(e as Map<String, dynamic>))
-          .toList(),
+      id: jsonString(json['id']) ?? 'p${index + 1}',
+      imagePath: jsonString(json['imagePath']),
+      segments: segments,
     );
   }
 }
