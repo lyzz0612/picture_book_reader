@@ -52,3 +52,8 @@ app.*.map.json
 # CI 生成的产物（不应入库）
 manifest.json
 app-release-*.apk
+
+# Worker
+node_modules/
+worker/.wrangler/
+worker/.dev.vars

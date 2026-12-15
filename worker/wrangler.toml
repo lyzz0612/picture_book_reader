@@ -1,0 +1,43 @@
+# StoryBloom R2 绘本索引 Worker
+#
+# 部署前准备：
+# 1. 把下面的 bucket_name 换成实际存放绘本目录的 R2 bucket。
+# 2. 创建队列：wrangler queues create storybloom-book-events
+# 3. 配置全量重建 token：wrangler secret put REBUILD_TOKEN
+# 4. 在 R2 控制台给该 bucket 配置事件通知（只能匹配 book.json）：
+#      事件类型：object-create
+#      前缀：picture-book/books/
+#      后缀：book.json
+#      队列：storybloom-book-events
+#    前缀必须与 [vars] DIRECTORY 保持一致。
+# 5. 部署：wrangler deploy
+# 6. 首次上线执行一次全量重建：
+#      curl -X POST -H "Authorization: Bearer $REBUILD_TOKEN" https://<worker>/rebuild
+#
+# 目录（DIRECTORY）不写死在代码里：Worker、R2 事件过滤、App 的
+# BOOKS_INDEX_URL 必须用同一个值。
+
+name = "storybloom-books-index"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[[r2_buckets]]
+binding = "BOOKS"
+# 替换成实际存放 <DIRECTORY> 的 bucket 名称（这里只是语法合法的占位值）。
+bucket_name = "storybloom-books"
+
+[[queues.producers]]
+binding = "BOOK_EVENTS"
+queue = "storybloom-book-events"
+
+[[queues.consumers]]
+queue = "storybloom-book-events"
+# 一次只处理一条，并限制并发为 1，保证 index.json 的读改写串行。
+max_batch_size = 1
+max_batch_timeout = 5
+max_concurrency = 1
+max_retries = 10
+
+[vars]
+DIRECTORY = "picture-book/books"
+PUBLIC_BASE_URL = "https://r2.skyup.top"

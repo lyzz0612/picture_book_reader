@@ -35,7 +35,7 @@ class DownloadCancelledException implements Exception {
 ///
 /// 支持两种包：
 /// - 文字版：单个 book JSON（字段与内置 meta.json 一致）
-/// - 绘本版：storybloom 导出的社交分享包 ZIP（images/page-NN.png + story-bilingual.txt）
+/// - 绘本版：StoryBloom R2 阅读包（book.json + cover.webp + images.zip）
 class RemoteBookService {
   RemoteBookService._();
   static final RemoteBookService instance = RemoteBookService._();
@@ -44,11 +44,8 @@ class RemoteBookService {
   static const String _sourceFileName = '.source.json';
   static const String _imagesDirName = 'images';
 
-  static final RegExp _pageImagePattern =
-      RegExp(r'^page[-_](\d+)\.(png|jpe?g|webp)$', caseSensitive: false);
-  static final RegExp _pageBlockPattern =
-      RegExp(r'^page\s*(\d+)$', caseSensitive: false);
-  static final RegExp _zhPrefixPattern = RegExp(r'^中文\s*[:：]\s?');
+  static final RegExp _imageFilePattern =
+      RegExp(r'\.(png|jpe?g|webp)$', caseSensitive: false);
 
   Directory? _rootDir;
 
@@ -163,15 +160,14 @@ class RemoteBookService {
     await dir.create(recursive: true);
 
     try {
-      if (entry.mode == BookMode.pictureBook && entry.zipUrl != null) {
-        await _downloadStorybloomPackage(
-          entry,
-          dir,
-          onProgress,
-          cancelToken,
-        );
+      if (entry.mode == BookMode.pictureBook &&
+          entry.bookUrl != null &&
+          entry.zipUrl != null) {
+        await _downloadStorybloomBook(entry, dir, onProgress, cancelToken);
       } else if (entry.bookUrl != null) {
         await _downloadBookJson(entry, dir, onProgress, cancelToken);
+      } else if (entry.zipUrl != null) {
+        throw BookPackageException('绘本包缺少 book.json，请刷新书架');
       } else {
         throw BookPackageException('这本书没有可用的下载地址');
       }
@@ -286,104 +282,146 @@ class RemoteBookService {
     }
   }
 
-  /// 绘本版：storybloom 社交分享包
-  Future<void> _downloadStorybloomPackage(
+  /// 绘本版：StoryBloom R2 阅读包（book.json + cover.webp + images.zip）
+  Future<void> _downloadStorybloomBook(
     BookIndexEntry entry,
     Directory dir,
     void Function(int, int)? onProgress,
     DownloadCancelToken? cancelToken,
   ) async {
-    final bytes = await _downloadBytes(
+    final bookBytes = await _downloadBytes(
+      entry.bookUrl!,
+      cancelToken: cancelToken,
+    );
+    final decoded = jsonDecode(utf8.decode(bookBytes));
+    if (decoded is! Map) {
+      throw BookPackageException('book.json 格式不正确');
+    }
+    final book = Map<String, dynamic>.from(decoded);
+
+    final rawPages = book['pages'];
+    if (rawPages is! List || rawPages.isEmpty) {
+      throw BookPackageException('book.json 里没有页面');
+    }
+
+    final title = _nonEmptyString(book['title']) ?? entry.title;
+    final coverName = _nonEmptyString(book['cover']);
+
+    String? coverPath;
+    final coverUrl = _resolveCoverUrl(entry, coverName);
+    if (coverUrl != null) {
+      try {
+        final coverBytes = await _downloadBytes(
+          coverUrl,
+          cancelToken: cancelToken,
+        );
+        final coverFile = File(
+          '${dir.path}/${_coverFileName(coverName, coverUrl)}',
+        );
+        await coverFile.writeAsBytes(coverBytes);
+        coverPath = coverFile.path;
+      } on DownloadCancelledException {
+        rethrow;
+      } catch (err) {
+        debugPrint('[Books] 封面下载失败，改用第一页图片: $err');
+      }
+    }
+
+    final zipBytes = await _downloadBytes(
       entry.zipUrl!,
       onProgress: onProgress,
       cancelToken: cancelToken,
     );
     final expectedSha = entry.sha256;
     if (expectedSha != null && expectedSha.isNotEmpty) {
-      final actual = sha256.convert(bytes).toString();
+      final actual = sha256.convert(zipBytes).toString();
       if (actual != expectedSha.toLowerCase()) {
         throw BookPackageException('文件校验失败');
       }
     }
 
-    final archive = ZipDecoder().decodeBytes(bytes);
-    final images = <int, Uint8List>{};
-    String? storyText;
+    final archive = ZipDecoder().decodeBytes(zipBytes);
+    final images = <String, Uint8List>{};
     var totalBytes = 0;
-
     for (final file in archive.files) {
       if (!file.isFile) continue;
       final name = file.name.replaceAll('\\', '/');
-      if (name.startsWith('/') || name.contains('..')) continue;
+      if (name.startsWith('/') || name.split('/').contains('..')) continue;
+      final baseName = name.split('/').last;
+      if (!_imageFilePattern.hasMatch(baseName)) continue;
       final content = file.content as List<int>;
       totalBytes += content.length;
       if (totalBytes > AppConstants.maxBookPackageBytes) {
         throw BookPackageException('压缩包解压后体积超出限制');
       }
-      final baseName = name.split('/').last;
-      final imageMatch = _pageImagePattern.firstMatch(baseName);
-      if (imageMatch != null) {
-        final pageNumber = int.parse(imageMatch.group(1)!);
-        images[pageNumber] = Uint8List.fromList(content);
-        continue;
-      }
-      final lower = baseName.toLowerCase();
-      if (lower.endsWith('.txt') && !lower.startsWith('readme')) {
-        storyText ??= utf8.decode(content, allowMalformed: true);
-      }
+      images[baseName] = Uint8List.fromList(content);
     }
 
-    if (images.isEmpty) {
-      throw BookPackageException('压缩包里没有找到页面图片');
-    }
-    if (storyText == null) {
-      throw BookPackageException('压缩包里没有找到故事文本');
-    }
+    final indexedPages = rawPages.whereType<Map>().toList();
+    final orderedPages = <({int number, Map page})>[
+      for (var index = 0; index < indexedPages.length; index++)
+        (
+          number: _pageNumber(indexedPages[index]) ?? index + 1,
+          page: indexedPages[index],
+        ),
+    ]..sort((left, right) => left.number.compareTo(right.number));
 
-    final parsed = _parseStorybloomText(storyText);
-    if (parsed.texts.isEmpty) {
-      throw BookPackageException('故事文本里没有找到分页信息');
+    final referencesImage = orderedPages.any(
+      (item) => _nonEmptyString(item.page['image']) != null,
+    );
+    if (images.isEmpty && referencesImage) {
+      throw BookPackageException('images.zip 里没有找到页面图片');
     }
 
     final imageDir = Directory('${dir.path}/$_imagesDirName');
     await imageDir.create(recursive: true);
 
     final pages = <Map<String, dynamic>>[];
-    var firstImagePath = '';
-    final pageNumbers = parsed.texts.keys.toList()..sort();
-    for (final pageNumber in pageNumbers) {
-      final text = parsed.texts[pageNumber]!.trim();
-      if (text.isEmpty) continue;
+    var totalChars = 0;
+    String? firstImagePath;
+
+    for (final item in orderedPages) {
+      final raw = item.page;
+      final pageNumber = item.number;
+      final text = _nonEmptyString(raw['text']) ?? '';
+      final imageName = _nonEmptyString(raw['image']);
+
       String? imagePath;
-      final imageBytes = images[pageNumber];
-      if (imageBytes != null) {
-        final fileName =
-            'page-${pageNumber.toString().padLeft(2, '0')}.png';
-        final file = File('${imageDir.path}/$fileName');
+      final imageBytes = imageName == null
+          ? null
+          : images[imageName] ?? images[imageName.split('/').last];
+      if (imageBytes != null && imageName != null) {
+        final file = File(
+          '${imageDir.path}/${_safeSegment(imageName.split('/').last)}',
+        );
         await file.writeAsBytes(imageBytes);
         imagePath = file.path;
-        if (firstImagePath.isEmpty) firstImagePath = file.path;
+        firstImagePath ??= imagePath;
+      } else if (imageName != null) {
+        debugPrint('[Books] images.zip 缺少页面图片: $imageName');
       }
+
+      if (text.isEmpty && imagePath == null) continue;
+      totalChars += text.length;
       pages.add({
         'id': 'p$pageNumber',
         'imagePath': imagePath,
-        'segments': [
-          {'id': 's$pageNumber', 'text': text},
-        ],
+        'segments': text.isEmpty
+            ? const <Map<String, dynamic>>[]
+            : <Map<String, dynamic>>[
+                {'id': 's$pageNumber', 'text': text},
+              ],
       });
     }
 
     if (pages.isEmpty) {
-      throw BookPackageException('故事文本解析后没有任何页面');
+      throw BookPackageException('book.json 解析后没有任何页面');
     }
 
-    final totalChars = parsed.texts.values.fold<int>(0, (sum, t) => sum + t.length);
     final meta = {
       'id': entry.id,
-      'title': (parsed.title?.trim().isNotEmpty == true)
-          ? parsed.title!.trim()
-          : entry.title,
-      'coverPath': firstImagePath,
+      'title': title,
+      'coverPath': coverPath ?? firstImagePath ?? '',
       'mode': 'pictureBook',
       'estimatedMinutes': entry.estimatedMinutes ??
           (totalChars / 300).ceil().clamp(1, 60).toInt(),
@@ -393,45 +431,51 @@ class RemoteBookService {
         .writeAsString(const JsonEncoder.withIndent('  ').convert(meta));
   }
 
-  /// 解析 story-bilingual.txt：首行为书名，之后按空行分块，每块取「中文：」一行
-  _StorybloomStory _parseStorybloomText(String raw) {
-    final lines = raw
-        .replaceFirst('\uFEFF', '')
-        .replaceAll('\r\n', '\n')
-        .split('\n');
-
-    final blocks = <List<String>>[];
-    var current = <String>[];
-    for (final line in lines) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty) {
-        if (current.isNotEmpty) {
-          blocks.add(current);
-          current = <String>[];
-        }
-      } else {
-        current.add(trimmed);
-      }
+  String? _resolveCoverUrl(BookIndexEntry entry, String? coverName) {
+    final indexed = entry.coverPath;
+    if (indexed.startsWith('http://') || indexed.startsWith('https://')) {
+      return indexed;
     }
-    if (current.isNotEmpty) blocks.add(current);
+    final base = entry.bookUrl;
+    if (base == null) return null;
+    final relative = coverName ?? indexed;
+    if (relative.isEmpty) return null;
+    return _resolveRelativeUrl(base, relative);
+  }
 
-    String? title;
-    final texts = <int, String>{};
-    for (final block in blocks) {
-      final match = _pageBlockPattern.firstMatch(block.first);
-      if (match == null) {
-        title ??= block.first;
-        continue;
-      }
-      final pageNumber = int.parse(match.group(1)!);
-      for (final line in block.skip(1)) {
-        if (_zhPrefixPattern.hasMatch(line)) {
-          texts[pageNumber] = line.replaceFirst(_zhPrefixPattern, '');
-          break;
-        }
-      }
+  String _resolveRelativeUrl(String base, String relative) {
+    if (relative.startsWith('http://') || relative.startsWith('https://')) {
+      return relative;
     }
-    return _StorybloomStory(title: title, texts: texts);
+    final uri = Uri.parse(base);
+    final slash = uri.path.lastIndexOf('/');
+    final dirPath = slash >= 0 ? uri.path.substring(0, slash + 1) : '/';
+    final path = relative.startsWith('/') ? relative : '$dirPath$relative';
+    return '${uri.origin}$path';
+  }
+
+  String _coverFileName(String? coverName, String url) {
+    var name = coverName?.split('/').last ?? '';
+    if (name.isEmpty) {
+      name = Uri.parse(url).path.split('/').last;
+    }
+    if (name.isEmpty || !_imageFilePattern.hasMatch(name)) {
+      return 'cover.webp';
+    }
+    return _safeSegment(name);
+  }
+
+  int? _pageNumber(Map page) {
+    final value = page['page'];
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value);
+    return null;
+  }
+
+  String? _nonEmptyString(Object? value) {
+    if (value is! String) return null;
+    final trimmed = value.trim();
+    return trimmed.isEmpty ? null : trimmed;
   }
 
   Future<Uint8List> _downloadBytes(
@@ -480,10 +524,4 @@ class RemoteBookService {
     };
     await File('${dir.path}/$_sourceFileName').writeAsString(jsonEncode(data));
   }
-}
-
-class _StorybloomStory {
-  final String? title;
-  final Map<int, String> texts;
-  _StorybloomStory({required this.title, required this.texts});
 }

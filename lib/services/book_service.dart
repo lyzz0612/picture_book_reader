@@ -11,7 +11,7 @@ import 'remote_book_service.dart';
 ///
 /// 三个来源合并成同一个列表：
 /// - 内置：`assets/books/index.json`（离线兜底）
-/// - 远端：R2 上的 `books/index.json`（同 id 覆盖内置，内容更新不必发版）
+/// - 远端：R2 上由 Worker 生成的 `index.json`（同 id 覆盖内置，内容更新不必发版）
 /// - 本地：已下载到设备的书（同 id 覆盖远端）
 class BookService {
   BookService._();
