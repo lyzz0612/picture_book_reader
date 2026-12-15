@@ -65,12 +65,14 @@ async function readIndex(env: Env): Promise<IndexFile> {
 }
 
 async function writeIndex(env: Env, index: IndexFile): Promise<void> {
-  await env.BOOKS.put(indexKey(env), `${JSON.stringify(index, null, 2)}\n`, {
+  const key = indexKey(env);
+  await env.BOOKS.put(key, `${JSON.stringify(index, null, 2)}\n`, {
     httpMetadata: {
       contentType: "application/json",
       cacheControl: "no-cache",
     },
   });
+  console.info(`[books-index] 写入索引 ${key}：${index.books.length} 条`);
 }
 
 /** 文字版封面可选：优先用 book.json 引用的文件名，否则探测常见封面名。 */
@@ -206,10 +208,19 @@ async function processBook(env: Env, bookPath: string): Promise<void> {
   console.log(`[books-index] 更新 ${bookPath}`);
 }
 
+type RebuildTrigger = "http" | "cron";
+
 async function rebuild(
   env: Env,
+  trigger: RebuildTrigger,
 ): Promise<{ scanned: number; books: number; skipped: number }> {
+  const startedAt = Date.now();
   const directory = directoryOf(env);
+  console.info(
+    `[books-index] 重建开始 trigger=${trigger} directory=${directory}`,
+  );
+
+  const keyCounts = { total: 0, textBooks: 0, pictures: 0, legacy: 0 };
   const bookPaths: string[] = [];
   let cursor: string | undefined;
 
@@ -219,27 +230,50 @@ async function rebuild(
       ...(cursor ? { cursor } : {}),
     });
     for (const object of page.objects) {
+      keyCounts.total += 1;
       const bookPath = parseBookKey(object.key, directory);
-      if (bookPath) bookPaths.push(bookPath);
+      if (!bookPath) continue;
+      if (bookPath.startsWith("text-books/")) {
+        keyCounts.textBooks += 1;
+      } else if (bookPath.startsWith("pictures/")) {
+        keyCounts.pictures += 1;
+      } else {
+        keyCounts.legacy += 1;
+      }
+      bookPaths.push(bookPath);
     }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
+
+  console.info(
+    `[books-index] 扫描到 ${keyCounts.total} 个 key：text-books ${keyCounts.textBooks} 个，pictures ${keyCounts.pictures} 个，旧格式 ${keyCounts.legacy} 个`,
+  );
 
   const entries: IndexEntry[] = [];
   let skipped = 0;
   for (const bookPath of bookPaths) {
     const result = await loadEntry(env, bookPath);
+    const bookId = bookPath.split("/").pop() ?? bookPath;
     if (result.entry) {
       entries.push(result.entry);
+      const format = result.entry.format
+        ? ` format=${result.entry.format}`
+        : "";
+      console.log(
+        `[books-index] 收录 bookId=${bookId} path=${bookPath} mode=${result.entry.mode}${format}`,
+      );
     } else {
       skipped += 1;
-      console.warn(`[books-index] 重建跳过 ${bookPath}: ${result.reason}`);
+      console.log(
+        `[books-index] 跳过 bookId=${bookId} path=${bookPath}: ${result.reason}`,
+      );
     }
   }
 
-  await writeIndex(env, replaceEntries(entries));
-  console.log(
-    `[books-index] 全量重建完成: 扫描到 ${bookPaths.length} 本，写入 ${entries.length} 本，跳过 ${skipped} 个`,
+  const index = replaceEntries(entries);
+  await writeIndex(env, index);
+  console.info(
+    `[books-index] 重建结束 trigger=${trigger} 耗时 ${Date.now() - startedAt}ms：扫描 key ${keyCounts.total} 个，写入 ${entries.length} 本，跳过 ${skipped} 个`,
   );
   return { scanned: bookPaths.length, books: entries.length, skipped };
 }
@@ -325,18 +359,12 @@ export default {
    * 直接复用 rebuild()，避免依赖付费的 R2 事件通知。
    */
   async scheduled(
-    controller: ScheduledController,
+    _controller: ScheduledController,
     env: Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
-    console.log(
-      `[books-index] 定时重建开始: ${new Date(controller.scheduledTime).toISOString()}`,
-    );
     try {
-      const result = await rebuild(env);
-      console.log(
-        `[books-index] 定时重建写入完成: 扫描到 ${result.scanned} 本，写入 ${result.books} 本，跳过 ${result.skipped} 个`,
-      );
+      await rebuild(env, "cron");
     } catch (error) {
       console.error(`[books-index] 定时重建失败: ${String(error)}`);
       throw error;
@@ -347,7 +375,7 @@ export default {
     for (const message of batch.messages) {
       try {
         if (isRebuildMessage(message.body)) {
-          await rebuild(env);
+          await rebuild(env, "http");
           message.ack();
           continue;
         }
