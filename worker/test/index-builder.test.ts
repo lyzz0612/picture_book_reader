@@ -6,6 +6,7 @@ import {
   normalizeDirectory,
   normalizeIndex,
   parseBookKey,
+  referencedPageImages,
   replaceEntries,
   upsertEntry,
   type IndexEntry,
@@ -29,6 +30,7 @@ function entryFor(overrides: Partial<IndexEntry> = {}): IndexEntry {
     id: "book-1",
     title: "小兔子的冒险",
     mode: "pictureBook",
+    format: "zip",
     coverUrl: `${publicBaseUrl}/${directory}/book-1/cover.webp`,
     bookUrl: `${publicBaseUrl}/${directory}/book-1/book.json`,
     zipUrl: `${publicBaseUrl}/${directory}/book-1/images.zip`,
@@ -57,10 +59,19 @@ describe("parseBookKey", () => {
     expect(parseBookKey(`${directory}/abc/book.json`, directory)).toBe("abc");
   });
 
-  it("拒绝 index.json、深层路径和其它目录", () => {
+  it("接受 <directory>/pictures/<bookId>/book.json 并返回相对书目录", () => {
+    expect(
+      parseBookKey(`${directory}/pictures/abc/book.json`, directory),
+    ).toBe("pictures/abc");
+  });
+
+  it("拒绝 index.json、text-books、深层路径和其它目录", () => {
     expect(parseBookKey(`${directory}/index.json`, directory)).toBeNull();
     expect(
       parseBookKey(`${directory}/abc/nested/book.json`, directory),
+    ).toBeNull();
+    expect(
+      parseBookKey(`${directory}/text-books/abc/book.json`, directory),
     ).toBeNull();
     expect(parseBookKey(`other/abc/book.json`, directory)).toBeNull();
   });
@@ -75,21 +86,38 @@ describe("estimateMinutes", () => {
   });
 });
 
+describe("referencedPageImages", () => {
+  it("提取 pages[].image、去重并忽略空值", () => {
+    expect(
+      referencedPageImages([
+        { image: "page-01.webp" },
+        { image: " page-02.webp " },
+        { image: "page-01.webp" },
+        { text: "没有图片" },
+        null,
+      ]),
+    ).toEqual(["page-01.webp", "page-02.webp"]);
+    expect(referencedPageImages(undefined)).toEqual([]);
+  });
+});
+
 describe("buildEntry", () => {
-  it("生成绝对 URL、固定字段和字数估算", () => {
+  it("zip 格式生成绝对 URL、固定字段和字数估算", () => {
     const entry = buildEntry({
-      bookId: "book-1",
+      bookPath: "book-1",
       book: book([{ kind: "inner", page: 1, text: "字".repeat(301), image: "page-01.webp" }]),
       directory,
       publicBaseUrl: `${publicBaseUrl}/`,
       updatedAt: "2026-12-15T11:00:00.000Z",
       sizeBytes: 1234567,
+      format: "zip",
     });
 
     expect(entry).toEqual({
       id: "book-1",
       title: "小兔子的冒险",
       mode: "pictureBook",
+      format: "zip",
       coverUrl: `${publicBaseUrl}/${directory}/book-1/cover.webp`,
       bookUrl: `${publicBaseUrl}/${directory}/book-1/book.json`,
       zipUrl: `${publicBaseUrl}/${directory}/book-1/images.zip`,
@@ -100,14 +128,41 @@ describe("buildEntry", () => {
     });
   });
 
+  it("直传图片格式省略 zipUrl，并按 pictures/<bookId> 拼 URL", () => {
+    const entry = buildEntry({
+      bookPath: "pictures/book-9",
+      book: book([{ page: 1, text: "字".repeat(301), image: "page-01.webp" }]),
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 2048,
+      format: "images",
+    });
+
+    expect(entry).toEqual({
+      id: "book-9",
+      title: "小兔子的冒险",
+      mode: "pictureBook",
+      format: "images",
+      coverUrl: `${publicBaseUrl}/${directory}/pictures/book-9/cover.webp`,
+      bookUrl: `${publicBaseUrl}/${directory}/pictures/book-9/book.json`,
+      estimatedMinutes: 2,
+      sizeBytes: 2048,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      textInImage: false,
+    });
+    expect(entry).not.toHaveProperty("zipUrl");
+  });
+
   it("title 为空时回退 bookId", () => {
     const entry = buildEntry({
-      bookId: "book-2",
+      bookPath: "book-2",
       book: { pages: [{ text: "x" }], title: "   " },
       directory,
       publicBaseUrl,
       updatedAt: "2026-12-15T11:00:00.000Z",
       sizeBytes: 1,
+      format: "zip",
     });
     expect(entry?.title).toBe("book-2");
   });
@@ -115,22 +170,24 @@ describe("buildEntry", () => {
   it("缺少 pages 或没有页面时返回 null", () => {
     expect(
       buildEntry({
-        bookId: "book-3",
+        bookPath: "book-3",
         book: {},
         directory,
         publicBaseUrl,
         updatedAt: "2026-12-15T11:00:00.000Z",
         sizeBytes: 1,
+        format: "zip",
       }),
     ).toBeNull();
     expect(
       buildEntry({
-        bookId: "book-4",
+        bookPath: "book-4",
         book: { pages: [] },
         directory,
         publicBaseUrl,
         updatedAt: "2026-12-15T11:00:00.000Z",
         sizeBytes: 1,
+        format: "zip",
       }),
     ).toBeNull();
   });
@@ -175,5 +232,27 @@ describe("index merge", () => {
     });
     expect(normalized.books).toHaveLength(1);
     expect(normalizeIndex("oops")).toEqual({ books: [] });
+  });
+
+  it("保留直传图片条目（无 zipUrl）与缺少 format 的旧条目", () => {
+    const imagesEntry = entryFor({
+      id: "book-9",
+      format: "images",
+      zipUrl: undefined,
+      coverUrl: `${publicBaseUrl}/${directory}/pictures/book-9/cover.webp`,
+      bookUrl: `${publicBaseUrl}/${directory}/pictures/book-9/book.json`,
+    });
+    const legacy: Record<string, unknown> = { ...entryFor({ id: "book-8" }) };
+    delete legacy.format;
+
+    const normalized = normalizeIndex({ books: [imagesEntry, legacy] });
+    expect(normalized.books.map((item) => item.id)).toEqual(["book-9", "book-8"]);
+  });
+
+  it("过滤未知 format 的条目", () => {
+    const normalized = normalizeIndex({
+      books: [{ ...entryFor(), format: "unknown" }],
+    });
+    expect(normalized.books).toHaveLength(0);
   });
 });
