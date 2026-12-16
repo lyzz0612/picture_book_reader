@@ -40,7 +40,12 @@ class BookIndexEntry {
 
   final int? sizeBytes;
   final String? sha256;
+
+  /// 索引里的书籍版本（Worker 写入的 `updatedAt`），用于判断本地缓存是否过期
   final String? updatedAt;
+
+  /// 本地已下载但索引版本已变化，需要重新下载覆盖
+  final bool needsUpdate;
 
   /// 文本是否已经烧进图片；StoryBloom R2 阅读包固定为 false
   final bool textInImage;
@@ -59,6 +64,7 @@ class BookIndexEntry {
     this.sizeBytes,
     this.sha256,
     this.updatedAt,
+    this.needsUpdate = false,
     this.textInImage = true,
   });
 
@@ -169,7 +175,31 @@ class BookIndexEntry {
       sizeBytes: sizeBytes,
       sha256: sha256,
       updatedAt: updatedAt,
+      needsUpdate: needsUpdate,
       textInImage: textInImage,
+    );
+  }
+
+  /// 索引版本已更新：保留本地可读路径，同时挂上远端新版本的下载地址。
+  ///
+  /// [updatedAt] 取远端版本，下载队列据此判断本地缓存已过期。
+  BookIndexEntry updatingTo(BookIndexEntry remote) {
+    return BookIndexEntry(
+      id: id,
+      title: title,
+      mode: mode,
+      coverPath: coverPath,
+      estimatedMinutes: estimatedMinutes,
+      category: category ?? remote.category,
+      origin: origin,
+      metaPath: metaPath,
+      bookUrl: remote.bookUrl,
+      zipUrl: remote.zipUrl,
+      sizeBytes: remote.sizeBytes,
+      sha256: remote.sha256,
+      updatedAt: remote.updatedAt,
+      needsUpdate: true,
+      textInImage: remote.textInImage,
     );
   }
 }

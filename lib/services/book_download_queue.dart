@@ -30,11 +30,11 @@ class BookDownloadQueue {
   bool isDownloading(String id) => _currentId == id;
   bool isQueued(String id) => _queuedIds.contains(id);
 
-  /// 把远端未下载的书排进静默队列
+  /// 把远端未下载或本地版本已过期的书排进静默队列
   void seed(Iterable<BookIndexEntry> entries) {
     var added = false;
     for (final entry in entries) {
-      if (entry.origin != BookOrigin.remote) continue;
+      if (entry.origin != BookOrigin.remote && !entry.needsUpdate) continue;
       if (entry.id == _currentId || _queuedIds.contains(entry.id)) continue;
       _queue.add(entry);
       _queuedIds.add(entry.id);
@@ -80,12 +80,8 @@ class BookDownloadQueue {
         final token = DownloadCancelToken();
         _token = token;
         try {
-          if (await RemoteBookService.instance.isDownloaded(entry.id)) {
-            version.value++;
-            _complete(entry.id);
-            continue;
-          }
-          await RemoteBookService.instance.download(
+          // 版本一致时 ensureCurrent 直接返回，不重复下载
+          await RemoteBookService.instance.ensureCurrent(
             entry,
             cancelToken: token,
             onProgress: (received, total) {

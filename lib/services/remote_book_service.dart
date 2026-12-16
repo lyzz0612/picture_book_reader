@@ -40,6 +40,12 @@ class DownloadCancelledException implements Exception {
 /// - 绘本版（images）：`pictures/<id>/` 只有 book.json + cover.webp + 逐页图片
 class RemoteBookService {
   RemoteBookService._();
+
+  /// 测试用：指定书库根目录，绕开 path_provider 插件
+  @visibleForTesting
+  RemoteBookService.forTesting({required Directory rootDir})
+      : _rootDir = rootDir;
+
   static final RemoteBookService instance = RemoteBookService._();
 
   static const String _metaFileName = 'meta.json';
@@ -103,6 +109,14 @@ class RemoteBookService {
     return value.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_');
   }
 
+  /// 图片目录带书籍版本：同名图片在新版本下换成新路径，
+  /// 图片内存缓存（FileImage 以路径为 key）与磁盘上的旧文件同时失效。
+  Directory _versionedImageDir(Directory dir, BookIndexEntry entry) {
+    final version = jsonString(entry.updatedAt);
+    final token = version == null ? 'unversioned' : _safeSegment(version);
+    return Directory('${dir.path}/$_imagesDirName/$token');
+  }
+
   /// 拉取 R2 上的书架索引
   Future<List<BookIndexEntry>> fetchIndex() async {
     final response = await http
@@ -151,7 +165,8 @@ class RemoteBookService {
         final entry = BookIndexEntry.tryFromLocalMeta(
           json,
           metaPath: metaFile.path,
-          updatedAt: jsonString(source?['updatedAt']),
+          updatedAt:
+              jsonString(source?['updatedAt']) ?? jsonString(json['updatedAt']),
         );
         if (entry != null) entries.add(entry);
       } catch (err) {
@@ -231,16 +246,51 @@ class RemoteBookService {
     }
   }
 
-  Future<bool> isDownloaded(String id) async {
+  /// 本地是否已经下载了索引指定的版本
+  ///
+  /// [version] 为索引里的书籍版本；索引没有版本字段时沿用旧行为，只校验
+  /// meta 是否可用，避免无法判断版本时反复下载。
+  Future<bool> isDownloaded(String id, {String? version}) async {
     final dir = await _bookDir(id);
     final metaFile = File('${dir.path}/$_metaFileName');
     if (!await metaFile.exists()) return false;
     try {
       final json = jsonMap(jsonDecode(await metaFile.readAsString()));
-      return json != null && _isMetaUsable(json);
+      if (json == null || !_isMetaUsable(json)) return false;
+      final expected = jsonString(version);
+      if (expected == null) return true;
+      return await _readLocalVersion(dir, json) == expected;
     } catch (_) {
       return false;
     }
+  }
+
+  /// 本地记录的书籍版本：优先 `.source.json`，兼容旧书从 meta.json 读取
+  Future<String?> _readLocalVersion(
+    Directory dir,
+    Map<String, dynamic> meta,
+  ) async {
+    final source = await _readSourceFile(dir);
+    return jsonString(source?['updatedAt']) ?? jsonString(meta['updatedAt']);
+  }
+
+  /// 版本一致时跳过下载；版本变化或尚未下载时重新下载整本并覆盖旧文件。
+  ///
+  /// 返回 true 表示确实执行了下载。
+  Future<bool> ensureCurrent(
+    BookIndexEntry entry, {
+    void Function(int received, int total)? onProgress,
+    DownloadCancelToken? cancelToken,
+  }) async {
+    if (await isDownloaded(entry.id, version: entry.updatedAt)) {
+      return false;
+    }
+    await download(
+      entry,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+    return true;
   }
 
   Future<String> loadLocalMetaRaw(BookIndexEntry entry) async {
@@ -280,11 +330,16 @@ class RemoteBookService {
     if (jsonString(json['category']) == null && entry.category != null) {
       json['category'] = entry.category;
     }
+    // 本地版本落进 meta，索引没有版本字段时也能用 .source.json 兜底判断
+    if (jsonString(json['updatedAt']) == null && entry.updatedAt != null) {
+      json['updatedAt'] = entry.updatedAt;
+    }
 
     await _localizeAssets(
       json,
       dir,
       cancelToken,
+      entry: entry,
       bookBaseUrl: _bookBaseUrl(bookUrl),
     );
 
@@ -300,8 +355,11 @@ class RemoteBookService {
     Map<String, dynamic> json,
     Directory dir,
     DownloadCancelToken? cancelToken, {
+    required BookIndexEntry entry,
     required String bookBaseUrl,
   }) async {
+    final imageDir = _versionedImageDir(dir, entry);
+
     Future<void> localizeKey(Map<String, dynamic> target, String key) async {
       final value = jsonString(target[key]);
       if (value == null) return;
@@ -311,7 +369,8 @@ class RemoteBookService {
         return;
       }
       final urls = _candidateAssetUrls(value, bookBaseUrl);
-      final local = await _downloadRelativeAsset(value, urls, dir, cancelToken);
+      final local =
+          await _downloadRelativeAsset(value, urls, imageDir, cancelToken);
       target[key] = local?.path ?? urls.first;
     }
 
@@ -342,7 +401,7 @@ class RemoteBookService {
   Future<File?> _downloadRelativeAsset(
     String relativePath,
     List<String> urls,
-    Directory dir,
+    Directory imageDir,
     DownloadCancelToken? cancelToken,
   ) async {
     Object? lastError;
@@ -353,7 +412,7 @@ class RemoteBookService {
           cancelToken: cancelToken,
         );
         final target = File(
-          '${dir.path}/$_imagesDirName/${relativePath.split('/').last}',
+          '${imageDir.path}/${relativePath.split('/').last}',
         );
         await target.parent.create(recursive: true);
         await target.writeAsBytes(bytes);
@@ -393,6 +452,8 @@ class RemoteBookService {
     final title = _nonEmptyString(book['title']) ?? entry.title;
     final coverName = _nonEmptyString(book['cover']);
     final category = entry.category ?? _nonEmptyString(book['category']);
+    final imageDir = _versionedImageDir(dir, entry);
+    await imageDir.create(recursive: true);
 
     String? coverPath;
     final coverUrl = _resolveCoverUrl(entry, coverName);
@@ -403,7 +464,7 @@ class RemoteBookService {
           cancelToken: cancelToken,
         );
         final coverFile = File(
-          '${dir.path}/${_coverFileName(coverName, coverUrl)}',
+          '${imageDir.path}/${_coverFileName(coverName, coverUrl)}',
         );
         await coverFile.writeAsBytes(coverBytes);
         coverPath = coverFile.path;
@@ -460,9 +521,6 @@ class RemoteBookService {
       throw BookPackageException('images.zip 里没有找到页面图片');
     }
 
-    final imageDir = Directory('${dir.path}/$_imagesDirName');
-    await imageDir.create(recursive: true);
-
     final pages = <Map<String, dynamic>>[];
     var totalChars = 0;
     String? firstImagePath;
@@ -513,6 +571,7 @@ class RemoteBookService {
       'estimatedMinutes': entry.estimatedMinutes ??
           (totalChars / 300).ceil().clamp(1, 60).toInt(),
       if (category != null) 'category': category,
+      if (entry.updatedAt != null) 'updatedAt': entry.updatedAt,
       'pages': pages,
     };
     await File('${dir.path}/$_metaFileName')
@@ -521,7 +580,7 @@ class RemoteBookService {
 
   /// 绘本版（images 格式）：book.json 只给出逐页图片名，没有 images.zip
   ///
-  /// 拉 `book.json`、封面，再按 `pages[].image` 逐张下载到 `images/`；
+  /// 拉 `book.json`、封面，再按 `pages[].image` 逐张下载到 `images/<version>/`；
   /// 生成的 meta.json 与 zip 分支保持一致（`imagePath` + `segments`）。
   /// 单张图缺失只跳过该页，不整本失败；累计体积仍受
   /// [AppConstants.maxBookPackageBytes] 约束。
@@ -550,6 +609,8 @@ class RemoteBookService {
     final title = _nonEmptyString(book['title']) ?? entry.title;
     final coverName = _nonEmptyString(book['cover']);
     final category = entry.category ?? _nonEmptyString(book['category']);
+    final imageDir = _versionedImageDir(dir, entry);
+    await imageDir.create(recursive: true);
 
     String? coverPath;
     final coverUrl = _resolveCoverUrl(entry, coverName);
@@ -560,7 +621,7 @@ class RemoteBookService {
           cancelToken: cancelToken,
         );
         final coverFile = File(
-          '${dir.path}/${_coverFileName(coverName, coverUrl)}',
+          '${imageDir.path}/${_coverFileName(coverName, coverUrl)}',
         );
         await coverFile.writeAsBytes(coverBytes);
         coverPath = coverFile.path;
@@ -579,9 +640,6 @@ class RemoteBookService {
           page: indexedPages[index],
         ),
     ]..sort((left, right) => left.number.compareTo(right.number));
-
-    final imageDir = Directory('${dir.path}/$_imagesDirName');
-    await imageDir.create(recursive: true);
 
     final pages = <Map<String, dynamic>>[];
     var totalChars = 0;
@@ -645,6 +703,7 @@ class RemoteBookService {
       'estimatedMinutes': entry.estimatedMinutes ??
           (totalChars / 300).ceil().clamp(1, 60).toInt(),
       if (category != null) 'category': category,
+      if (entry.updatedAt != null) 'updatedAt': entry.updatedAt,
       'pages': pages,
     };
     await File('${dir.path}/$_metaFileName')

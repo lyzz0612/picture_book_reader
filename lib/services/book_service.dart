@@ -52,14 +52,21 @@ class BookService {
         merged[entry.id] = entry;
       }
       // 已下载的书覆盖同 id 的远端条目，书架直接显示为可读；
+      // 索引版本变化时标记 needsUpdate，交给下载队列重新下载覆盖；
       // 旧版本下载的 meta 没有 category，用远端索引补齐，避免掉进未分类
       for (final entry in local) {
         final remoteEntry = merged[entry.id];
         if (remoteEntry == null) continue;
-        merged[entry.id] =
-            entry.category == null && remoteEntry.category != null
-                ? entry.withCategory(remoteEntry.category!)
-                : entry;
+        final remoteVersion = jsonString(remoteEntry.updatedAt);
+        final stale = remoteVersion != null &&
+            remoteVersion != jsonString(entry.updatedAt);
+        if (stale) {
+          merged[entry.id] = entry.updatingTo(remoteEntry);
+        } else if (entry.category == null && remoteEntry.category != null) {
+          merged[entry.id] = entry.withCategory(remoteEntry.category!);
+        } else {
+          merged[entry.id] = entry;
+        }
       }
     } else {
       // 纯离线兜底：内置示例书 + 已下载的书

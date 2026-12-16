@@ -146,7 +146,8 @@ class _BookshelfPageState extends State<BookshelfPage> {
                       coverPath: e.coverPath.isEmpty ? null : e.coverPath,
                       estimatedMinutes: e.estimatedMinutes,
                       categoryLabel: categoryDisplayName(e.category),
-                      needsDownload: e.origin == BookOrigin.remote,
+                      needsDownload:
+                          e.origin == BookOrigin.remote || e.needsUpdate,
                       onTap: () => _openBook(e),
                     );
                   },
@@ -221,7 +222,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
   }
 
   Future<void> _openBook(BookIndexEntry e) async {
-    if (e.origin == BookOrigin.remote) {
+    if (e.origin == BookOrigin.remote || e.needsUpdate) {
       await _downloadBook(e);
       return;
     }
