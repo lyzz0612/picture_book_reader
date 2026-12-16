@@ -18,8 +18,15 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
   /// 双栏「书页」布局的最小宽度：宽度够（平板、横屏）时左图右文
   static const double _spreadMinWidth = 720;
 
-  /// 单栏时字幕最多占用的页面高度比例
-  static const double _captionMaxHeightRatio = 0.45;
+  /// 字幕文字区固定按 5 行高预留：文字长短只影响区内滚动，不再撑高/压低版面
+  static const int _captionLineCount = 5;
+
+  /// 字幕进度行样式（换算固定行高时复用同一份定义）
+  static const TextStyle _captionMetaStyle = TextStyle(
+    color: AppTheme.readerInkMuted,
+    fontSize: 12,
+    height: 1.4,
+  );
 
   int _pageIndex = 0;
   int _segmentIndex = 0;
@@ -151,12 +158,12 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
       if (constraints.maxWidth >= _spreadMinWidth) {
         return _buildSpread();
       }
-      return _buildStacked(constraints);
+      return _buildStacked();
     });
   }
 
-  /// 手机竖屏：插画在上方（落在页面中间偏上），字幕在下方单独占位，互不遮挡
-  Widget _buildStacked(BoxConstraints constraints) {
+  /// 手机竖屏：插画固定在上半部（字幕区以外的全部高度），字幕在下方单独占位
+  Widget _buildStacked() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -166,33 +173,55 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
             child: _buildImagePane(),
           ),
         ),
-        if (_hasSegments)
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragEnd: _onSegmentDragEnd,
-            child: Container(
-              constraints: BoxConstraints(
-                maxHeight: constraints.maxHeight * _captionMaxHeightRatio,
-              ),
-              padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-              decoration: BoxDecoration(
-                color: AppTheme.readerPaper,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(20),
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.12),
-                    blurRadius: 16,
-                    offset: const Offset(0, -4),
-                  ),
-                ],
-              ),
-              child: SingleChildScrollView(child: _buildCaption()),
-            ),
-          ),
+        if (_hasSegments) _buildCaptionPanel(),
       ],
     );
+  }
+
+  /// 单栏字幕区：文字区固定 5 行高、区内单独滚动，进度行常驻不随文字走
+  Widget _buildCaptionPanel() {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragEnd: _onSegmentDragEnd,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+        decoration: BoxDecoration(
+          color: AppTheme.readerPaper,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.12),
+              blurRadius: 16,
+              offset: const Offset(0, -4),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: _captionTextAreaHeight(),
+              child: SingleChildScrollView(child: _buildCaptionText()),
+            ),
+            const SizedBox(height: 8),
+            _buildCaptionProgress(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 字幕文字区的固定高度：按当前字号与行高算 5 行
+  ///
+  /// 含 [TextSegmentView] 内部的上下各 4px 内边距，并跟随系统字体缩放；
+  /// 高度固定后，文字长短只改变区内滚动，插画区与图文明间距都保持不动。
+  double _captionTextAreaHeight() {
+    const style = AppTheme.readerCaptionStyle;
+    final fontSize =
+        MediaQuery.textScalerOf(context).scale(style.fontSize ?? 17);
+    final lineHeight = fontSize * (style.height ?? 1.2);
+    return lineHeight * _captionLineCount + 8;
   }
 
   /// 平板（宽度充足）：书页形式，左侧插画、右侧正文
@@ -236,18 +265,13 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
                       ? GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onHorizontalDragEnd: _onSegmentDragEnd,
-                          child: LayoutBuilder(builder: (context, box) {
-                            return SingleChildScrollView(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 16),
-                              child: ConstrainedBox(
-                                constraints: BoxConstraints(
-                                  minHeight: box.maxHeight - 32,
-                                ),
-                                child: Center(child: _buildCaption()),
-                              ),
-                            );
-                          }),
+                          // 右栏高度由书页卡片固定，正文在自己这块区域里滚动，
+                          // 上对齐：短文本不会把正文挤到中间留下大块空白
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 16),
+                            child: _buildCaption(),
+                          ),
                         )
                       : const SizedBox.shrink(),
                 ),
@@ -305,46 +329,52 @@ class _PictureReaderPageState extends State<PictureReaderPage> {
     );
   }
 
-  /// 字幕：当前文字段 + 进度行
+  /// 字幕：当前文字段 + 进度行（平板右栏整块滚动时用）
   Widget _buildCaption() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 240),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
-          transitionBuilder: (child, anim) =>
-              _slideSwitcher(child, anim, _segmentDirection),
-          child: TextSegmentView(
-            key: ValueKey('${_currentPage.id}-$_segmentIndex'),
-            segment: _currentPage.segments[_segmentIndex],
-            state: SegmentState.current,
-            textStyle: AppTheme.readerCaptionStyle,
-            textAlign: TextAlign.center,
-          ),
-        ),
+        _buildCaptionText(),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Text(
-              '文字 ${_segmentIndex + 1}/${_currentPage.segments.length} · 图片 ${_pageIndex + 1}/${widget.book.pages.length}',
-              style: const TextStyle(
-                color: AppTheme.readerInkMuted,
-                fontSize: 12,
-                height: 1.4,
-              ),
-            ),
-            const Spacer(),
-            if (_currentPage.segments.length > 1)
-              const Icon(
-                Icons.swap_horiz,
-                size: 14,
-                color: AppTheme.readerInkMuted,
-              ),
-          ],
+        _buildCaptionProgress(),
+      ],
+    );
+  }
+
+  /// 字幕正文：单段文字，切换时横向滑动
+  Widget _buildCaptionText() {
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 240),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) =>
+          _slideSwitcher(child, anim, _segmentDirection),
+      child: TextSegmentView(
+        key: ValueKey('${_currentPage.id}-$_segmentIndex'),
+        segment: _currentPage.segments[_segmentIndex],
+        state: SegmentState.current,
+        textStyle: AppTheme.readerCaptionStyle,
+        textAlign: TextAlign.center,
+      ),
+    );
+  }
+
+  /// 字幕进度行
+  Widget _buildCaptionProgress() {
+    return Row(
+      children: [
+        Text(
+          '文字 ${_segmentIndex + 1}/${_currentPage.segments.length} · 图片 ${_pageIndex + 1}/${widget.book.pages.length}',
+          style: _captionMetaStyle,
         ),
+        const Spacer(),
+        if (_currentPage.segments.length > 1)
+          const Icon(
+            Icons.swap_horiz,
+            size: 14,
+            color: AppTheme.readerInkMuted,
+          ),
       ],
     );
   }
