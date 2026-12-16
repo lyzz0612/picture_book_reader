@@ -24,7 +24,9 @@ class BookIndexEntry {
   /// 封面路径：assets 相对路径 / http URL / 本地绝对路径；缺失时为空串
   final String coverPath;
   final int? estimatedMinutes;
-  final BookCategory? category;
+
+  /// 分类名（单值）；null 表示未分类
+  final String? category;
   final BookOrigin origin;
 
   /// 内置书为 assets 相对路径；已下载书为本地绝对路径；远端书为 null
@@ -73,7 +75,7 @@ class BookIndexEntry {
           BookMode.pictureBook,
       coverPath: jsonString(json['coverPath']) ?? '',
       estimatedMinutes: jsonInt(json['estimatedMinutes']),
-      category: BookCategory.tryFromString(jsonString(json['category'])),
+      category: jsonString(json['category']),
       origin: BookOrigin.bundled,
       metaPath: metaPath,
     );
@@ -97,8 +99,7 @@ class BookIndexEntry {
     final bookUrl = jsonString(json['bookUrl']) ??
         jsonString(json['url']) ??
         (metaPath == null ? null : '$contentBaseUrl/$metaPath');
-    final zipUrl =
-        jsonString(json['zipUrl']) ?? jsonString(json['packageUrl']);
+    final zipUrl = jsonString(json['zipUrl']) ?? jsonString(json['packageUrl']);
     if (bookUrl == null && zipUrl == null) return null;
 
     return BookIndexEntry(
@@ -112,7 +113,7 @@ class BookIndexEntry {
         contentBaseUrl,
       ),
       estimatedMinutes: jsonInt(json['estimatedMinutes']),
-      category: BookCategory.tryFromString(jsonString(json['category'])),
+      category: jsonString(json['category']),
       bookUrl: bookUrl,
       zipUrl: zipUrl,
       sizeBytes: jsonInt(json['sizeBytes']),
@@ -145,10 +146,30 @@ class BookIndexEntry {
           BookMode.pictureBook,
       coverPath: jsonString(json['coverPath']) ?? '',
       estimatedMinutes: jsonInt(json['estimatedMinutes']),
-      category: BookCategory.tryFromString(jsonString(json['category'])),
+      category: jsonString(json['category']),
       origin: BookOrigin.local,
       metaPath: metaPath,
       updatedAt: updatedAt,
+    );
+  }
+
+  /// 旧版本下载的本地 meta 可能没有 category，用远端索引补齐分类
+  BookIndexEntry withCategory(String category) {
+    return BookIndexEntry(
+      id: id,
+      title: title,
+      mode: mode,
+      coverPath: coverPath,
+      estimatedMinutes: estimatedMinutes,
+      category: category,
+      origin: origin,
+      metaPath: metaPath,
+      bookUrl: bookUrl,
+      zipUrl: zipUrl,
+      sizeBytes: sizeBytes,
+      sha256: sha256,
+      updatedAt: updatedAt,
+      textInImage: textInImage,
     );
   }
 }

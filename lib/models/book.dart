@@ -18,7 +18,10 @@ enum BookMode {
   }
 }
 
-/// 文字版故事分类（仅 textOnly 模式使用）
+/// 旧版文字版内置书的固定分类
+///
+/// 新数据里的 `category` 已经是分类名字符串，不再限制在这几个值里；
+/// 这里保留枚举只为把旧索引/旧 meta 里的英文 key 映射成中文展示名。
 enum BookCategory {
   animal, // 动物拟人
   chineseFable, // 国产寓言
@@ -57,6 +60,13 @@ enum BookCategory {
       };
 }
 
+/// 分类展示名：旧枚举 key 转中文，新分类名原样展示，未分类统一叫「未分类」
+String categoryDisplayName(String? category) {
+  final value = jsonString(category);
+  if (value == null) return '未分类';
+  return BookCategory.tryFromString(value)?.label ?? value;
+}
+
 /// 绘本
 class Book {
   final String id; // 唯一标识
@@ -65,7 +75,7 @@ class Book {
   final BookMode mode; // 模式：textOnly / pictureBook
   final List<Page> pages; // 页面列表
   final int? estimatedMinutes; // 预计阅读时长（分钟）
-  final BookCategory? category; // 分类（仅文字版有意义）
+  final String? category; // 分类名（单值），null 表示未分类
 
   const Book({
     required this.id,
@@ -99,7 +109,7 @@ class Book {
       mode: mode,
       pages: pages,
       estimatedMinutes: jsonInt(json['estimatedMinutes']),
-      category: BookCategory.tryFromString(jsonString(json['category'])),
+      category: jsonString(json['category']),
     );
   }
 }

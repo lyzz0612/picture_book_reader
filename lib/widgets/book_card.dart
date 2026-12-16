@@ -7,6 +7,7 @@ class BookCard extends StatelessWidget {
   final String title;
   final String? coverPath; // assets 相对路径 / http URL / 本地绝对路径
   final int? estimatedMinutes; // 预计阅读时长（分钟），非空时在标题下方显示
+  final String? categoryLabel; // 分类展示名，非空时在标题下方显示
   final bool needsDownload; // 远端未下载，展示云下载角标
   final VoidCallback onTap;
 
@@ -15,6 +16,7 @@ class BookCard extends StatelessWidget {
     required this.title,
     this.coverPath,
     this.estimatedMinutes,
+    this.categoryLabel,
     this.needsDownload = false,
     required this.onTap,
   });
@@ -65,6 +67,10 @@ class BookCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
+                  if (categoryLabel != null) ...[
+                    const SizedBox(height: 4),
+                    _categoryBadge(label: categoryLabel!),
+                  ],
                   if (estimatedMinutes != null) ...[
                     const SizedBox(height: 4),
                     _DurationBadge(minutes: estimatedMinutes!),
@@ -94,6 +100,36 @@ class BookCard extends StatelessWidget {
               style: TextStyle(
                 fontSize: 11,
                 color: Colors.brown.shade700,
+              ),
+            ),
+          ],
+        ),
+      );
+
+  Widget _categoryBadge({required String label}) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: Colors.blueGrey.shade50,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.label_outline,
+              size: 12,
+              color: Colors.blueGrey.shade500,
+            ),
+            const SizedBox(width: 2),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Colors.blueGrey.shade700,
+                ),
               ),
             ),
           ],

@@ -22,8 +22,11 @@ class _BookshelfPageState extends State<BookshelfPage> {
   List<BookIndexEntry>? _entries;
   String? _error;
 
-  /// 当前选中的分类（null = 全部）。仅文字版使用。
-  BookCategory? _selectedCategory;
+  /// 「未分类」筛选项的哨兵值
+  static const String _uncategorized = '';
+
+  /// 当前选中的分类原始值：null = 全部，[_uncategorized] = 未分类
+  String? _selectedCategory;
 
   @override
   void initState() {
@@ -53,6 +56,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
       setState(() {
         _entries = all.where((e) => e.mode == widget.mode).toList();
         _error = null;
+        final selected = _selectedCategory;
+        if (selected != null &&
+            selected != _uncategorized &&
+            !_availableCategories.contains(selected)) {
+          _selectedCategory = null;
+        }
       });
       if (refreshRemote) {
         BookDownloadQueue.instance.seed(_entries!);
@@ -63,33 +72,36 @@ class _BookshelfPageState extends State<BookshelfPage> {
     }
   }
 
-  /// 文字版下当前可用的分类（依据实际数据动态生成）
-  List<BookCategory> get _availableCategories {
+  /// 当前可用的分类（依据实际数据动态生成，按原始值去重）
+  List<String> get _availableCategories {
     final entries = _entries;
     if (entries == null) return const [];
-    final set = <BookCategory>{};
+    final set = <String>{};
     for (final e in entries) {
       final c = e.category;
       if (c != null) set.add(c);
     }
-    // 固定顺序展示
-    return [
-      BookCategory.animal,
-      BookCategory.chineseFable,
-      BookCategory.foreignFable,
-      BookCategory.idiom,
-      BookCategory.lifeHabit,
-      BookCategory.sceneExperience,
-    ].where((c) => set.contains(c)).toList();
+    // 旧枚举分类固定顺序在前，其余新分类名按字典序排在后面
+    final known = <String>[
+      for (final c in BookCategory.values)
+        if (set.remove(c.name)) c.name,
+    ];
+    final rest = set.toList()..sort();
+    return [...known, ...rest];
   }
+
+  bool get _hasUncategorized =>
+      _entries?.any((e) => e.category == null) ?? false;
 
   List<BookIndexEntry> get _filteredEntries {
     final entries = _entries;
     if (entries == null) return const [];
-    if (_selectedCategory == null) return entries;
-    return entries
-        .where((e) => e.category == _selectedCategory)
-        .toList();
+    final selected = _selectedCategory;
+    if (selected == null) return entries;
+    if (selected == _uncategorized) {
+      return entries.where((e) => e.category == null).toList();
+    }
+    return entries.where((e) => e.category == selected).toList();
   }
 
   @override
@@ -109,8 +121,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
       return const Center(child: CircularProgressIndicator());
     }
     final list = _filteredEntries;
-    final showCategoryBar =
-        widget.mode == BookMode.textOnly && _availableCategories.isNotEmpty;
+    final showCategoryBar = _availableCategories.isNotEmpty;
 
     return Column(
       children: [
@@ -134,6 +145,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
                       title: e.title,
                       coverPath: e.coverPath.isEmpty ? null : e.coverPath,
                       estimatedMinutes: e.estimatedMinutes,
+                      categoryLabel: categoryDisplayName(e.category),
                       needsDownload: e.origin == BookOrigin.remote,
                       onTap: () => _openBook(e),
                     );
@@ -154,16 +166,26 @@ class _BookshelfPageState extends State<BookshelfPage> {
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            _categoryChip(label: '全部', selected: _selectedCategory == null,
+            _categoryChip(
+                label: '全部',
+                selected: _selectedCategory == null,
                 onTap: () {
-              setState(() => _selectedCategory = null);
-            }),
+                  setState(() => _selectedCategory = null);
+                }),
             for (final c in cats) ...[
               const SizedBox(width: 8),
               _categoryChip(
-                label: c.label,
+                label: categoryDisplayName(c),
                 selected: _selectedCategory == c,
                 onTap: () => setState(() => _selectedCategory = c),
+              ),
+            ],
+            if (_hasUncategorized) ...[
+              const SizedBox(width: 8),
+              _categoryChip(
+                label: '未分类',
+                selected: _selectedCategory == _uncategorized,
+                onTap: () => setState(() => _selectedCategory = _uncategorized),
               ),
             ],
           ],

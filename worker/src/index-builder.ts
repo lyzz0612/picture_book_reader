@@ -10,6 +10,8 @@ export interface BookJson {
   cover?: unknown;
   coverPath?: unknown;
   pages?: unknown;
+  /** 分类名（单值）；缺失、空串或非字符串都按未分类处理。 */
+  category?: unknown;
 }
 
 /**
@@ -29,6 +31,8 @@ export interface IndexEntry {
   format?: BookFormat;
   /** 文字版封面可选，缺失时省略。 */
   coverUrl?: string;
+  /** 分类名（单值）；未分类时省略，App 按「未分类」展示。 */
+  category?: string;
   bookUrl: string;
   /** 仅 `zip` 格式有值；直传图片与文字版省略。 */
   zipUrl?: string;
@@ -128,6 +132,16 @@ export function estimateMinutes(pages: unknown): number {
   return Math.min(60, Math.max(1, Math.ceil(totalChars / 300)));
 }
 
+/**
+ * book.json 的 `category` 只接受非空字符串；其它类型（含数字、对象、null）
+ * 一律视为未分类，由调用方省略该字段，不影响整本书收录。
+ */
+export function normalizeCategory(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 /** `pages[].image` 引用的内页图片文件名，去重并保持原顺序。 */
 export function referencedPageImages(pages: unknown): string[] {
   if (!Array.isArray(pages)) return [];
@@ -171,6 +185,7 @@ export function buildEntry(input: BuildEntryInput): IndexEntry | null {
     typeof book.title === "string" && book.title.trim()
       ? book.title.trim()
       : bookId;
+  const category = normalizeCategory(book.category);
   const updatedAt =
     typeof input.updatedAt === "string" && input.updatedAt
       ? input.updatedAt
@@ -182,6 +197,7 @@ export function buildEntry(input: BuildEntryInput): IndexEntry | null {
     mode: "pictureBook",
     format,
     coverUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "cover.webp"),
+    ...(category ? { category } : {}),
     bookUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "book.json"),
     ...(format === "zip"
       ? { zipUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "images.zip") }
@@ -218,6 +234,7 @@ export function buildTextEntry(input: BuildTextEntryInput): IndexEntry | null {
     typeof book.title === "string" && book.title.trim()
       ? book.title.trim()
       : bookId;
+  const category = normalizeCategory(book.category);
   const updatedAt =
     typeof input.updatedAt === "string" && input.updatedAt
       ? input.updatedAt
@@ -232,6 +249,7 @@ export function buildTextEntry(input: BuildTextEntryInput): IndexEntry | null {
     title,
     mode: "textOnly",
     ...(coverUrl ? { coverUrl } : {}),
+    ...(category ? { category } : {}),
     bookUrl: joinUrl(publicBaseUrl, dir, ...urlPath, "book.json"),
     estimatedMinutes: estimateMinutes(pages),
     sizeBytes:
@@ -255,6 +273,8 @@ function isIndexEntry(value: unknown): value is IndexEntry {
     entry.coverUrl === undefined || typeof entry.coverUrl === "string";
   const zipUrlValid =
     entry.zipUrl === undefined || typeof entry.zipUrl === "string";
+  const categoryValid =
+    entry.category === undefined || typeof entry.category === "string";
   return (
     typeof entry.id === "string" &&
     entry.id.length > 0 &&
@@ -262,6 +282,7 @@ function isIndexEntry(value: unknown): value is IndexEntry {
     modeValid &&
     formatValid &&
     coverUrlValid &&
+    categoryValid &&
     typeof entry.bookUrl === "string" &&
     zipUrlValid &&
     typeof entry.estimatedMinutes === "number" &&

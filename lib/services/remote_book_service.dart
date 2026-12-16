@@ -277,7 +277,9 @@ class RemoteBookService {
     // 索引已确定模式/分类/时长，书目缺这些字段时补齐，避免打开时解析失败
     json['mode'] ??= entry.mode.name;
     json['estimatedMinutes'] ??= entry.estimatedMinutes;
-    json['category'] ??= entry.category?.name;
+    if (jsonString(json['category']) == null && entry.category != null) {
+      json['category'] = entry.category;
+    }
 
     await _localizeAssets(
       json,
@@ -390,6 +392,7 @@ class RemoteBookService {
 
     final title = _nonEmptyString(book['title']) ?? entry.title;
     final coverName = _nonEmptyString(book['cover']);
+    final category = entry.category ?? _nonEmptyString(book['category']);
 
     String? coverPath;
     final coverUrl = _resolveCoverUrl(entry, coverName);
@@ -509,6 +512,7 @@ class RemoteBookService {
       'mode': 'pictureBook',
       'estimatedMinutes': entry.estimatedMinutes ??
           (totalChars / 300).ceil().clamp(1, 60).toInt(),
+      if (category != null) 'category': category,
       'pages': pages,
     };
     await File('${dir.path}/$_metaFileName')
@@ -545,6 +549,7 @@ class RemoteBookService {
 
     final title = _nonEmptyString(book['title']) ?? entry.title;
     final coverName = _nonEmptyString(book['cover']);
+    final category = entry.category ?? _nonEmptyString(book['category']);
 
     String? coverPath;
     final coverUrl = _resolveCoverUrl(entry, coverName);
@@ -639,6 +644,7 @@ class RemoteBookService {
       'mode': 'pictureBook',
       'estimatedMinutes': entry.estimatedMinutes ??
           (totalChars / 300).ceil().clamp(1, 60).toInt(),
+      if (category != null) 'category': category,
       'pages': pages,
     };
     await File('${dir.path}/$_metaFileName')

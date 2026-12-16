@@ -4,6 +4,7 @@ import {
   buildEntry,
   buildTextEntry,
   estimateMinutes,
+  normalizeCategory,
   normalizeDirectory,
   normalizeIndex,
   parseBookKey,
@@ -52,6 +53,20 @@ describe("normalizeDirectory", () => {
 
   it("空目录直接报错，避免拼出错误 key", () => {
     expect(() => normalizeDirectory("  ")).toThrow(/DIRECTORY/);
+  });
+});
+
+describe("normalizeCategory", () => {
+  it("只接受非空字符串，并去掉两侧空白", () => {
+    expect(normalizeCategory("  睡前故事 ")).toBe("睡前故事");
+  });
+
+  it("空串、非字符串与缺失都视为未分类", () => {
+    expect(normalizeCategory("   ")).toBeNull();
+    expect(normalizeCategory(undefined)).toBeNull();
+    expect(normalizeCategory(null)).toBeNull();
+    expect(normalizeCategory(123)).toBeNull();
+    expect(normalizeCategory({ name: "animal" })).toBeNull();
   });
 });
 
@@ -207,6 +222,35 @@ describe("buildEntry", () => {
       }),
     ).toBeNull();
   });
+
+  it("透传 book.json 的 category（单值，去掉两侧空白）", () => {
+    const entry = buildEntry({
+      bookPath: "pictures/book-5",
+      book: { ...book([{ text: "x" }]), category: " 睡前故事 " },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 1,
+      format: "images",
+    });
+    expect(entry?.category).toBe("睡前故事");
+  });
+
+  it("category 缺失、为空串或非字符串时省略字段但仍收录整本", () => {
+    for (const category of [undefined, "", "   ", 42, null, { name: "x" }]) {
+      const entry = buildEntry({
+        bookPath: "book-6",
+        book: { ...book([{ text: "x" }]), category },
+        directory,
+        publicBaseUrl,
+        updatedAt: "2026-12-15T11:00:00.000Z",
+        sizeBytes: 1,
+        format: "zip",
+      });
+      expect(entry).not.toBeNull();
+      expect(entry).not.toHaveProperty("category");
+    }
+  });
 });
 
 describe("buildTextEntry", () => {
@@ -268,6 +312,29 @@ describe("buildTextEntry", () => {
       }),
     ).toBeNull();
   });
+
+  it("透传 category，缺失时省略该字段", () => {
+    const withCategory = buildTextEntry({
+      bookPath: "text-books/text-4",
+      book: { title: "有分类", pages, category: "成语故事" },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 10,
+    });
+    expect(withCategory?.category).toBe("成语故事");
+
+    const withoutCategory = buildTextEntry({
+      bookPath: "text-books/text-5",
+      book: { title: "无分类", pages, category: 7 },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 10,
+    });
+    expect(withoutCategory).not.toBeNull();
+    expect(withoutCategory).not.toHaveProperty("category");
+  });
 });
 
 describe("index merge", () => {
@@ -309,6 +376,18 @@ describe("index merge", () => {
     });
     expect(normalized.books).toHaveLength(1);
     expect(normalizeIndex("oops")).toEqual({ books: [] });
+  });
+
+  it("保留带 category 的条目，也保留缺 category 的旧条目", () => {
+    const categorized = entryFor({ id: "book-2", category: "睡前故事" });
+    const normalized = normalizeIndex({ books: [entryFor(), categorized] });
+    expect(normalized.books).toHaveLength(2);
+    expect(
+      normalized.books.find((item) => item.id === "book-2")?.category,
+    ).toBe("睡前故事");
+    expect(
+      normalized.books.find((item) => item.id === "book-1"),
+    ).not.toHaveProperty("category");
   });
 
   it("保留直传图片条目（无 zipUrl）与缺少 format 的旧条目", () => {
