@@ -17,15 +17,18 @@ import {
 const directory = "picture-book/books";
 const publicBaseUrl = "https://r2.skyup.top";
 
-function book(pages: unknown[]) {
+function book(pages: unknown[], id = "book-1") {
   return {
-    id: "book-1",
+    id,
     title: "小兔子的冒险",
     summary: "",
     cover: "cover.webp",
     pages,
   };
 }
+
+const fullBookId = "3f8a1c2e-7b4d-4c1e-9a6f-2d5b8c0e1f37";
+const titledDirectory = "小船-3f8a1c2e";
 
 function entryFor(overrides: Partial<IndexEntry> = {}): IndexEntry {
   return {
@@ -162,7 +165,10 @@ describe("buildEntry", () => {
   it("直传图片格式省略 zipUrl，并按 pictures/<bookId> 拼 URL", () => {
     const entry = buildEntry({
       bookPath: "pictures/book-9",
-      book: book([{ page: 1, text: "字".repeat(301), image: "page-01.webp" }]),
+      book: book(
+        [{ page: 1, text: "字".repeat(301), image: "page-01.webp" }],
+        "book-9",
+      ),
       directory,
       publicBaseUrl,
       updatedAt: "2026-12-15T11:00:00.000Z",
@@ -183,6 +189,44 @@ describe("buildEntry", () => {
       textInImage: false,
     });
     expect(entry).not.toHaveProperty("zipUrl");
+  });
+
+  it("目录名是「书名-id 前八位」时用 book.json 的完整 id，URL 仍指向该中文目录", () => {
+    const entry = buildEntry({
+      bookPath: `pictures/${titledDirectory}`,
+      book: book([{ page: 1, text: "x", image: "page-01.webp" }], fullBookId),
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 10,
+      format: "images",
+    });
+
+    expect(entry?.id).toBe(fullBookId);
+    expect(entry?.coverUrl).toBe(
+      `${publicBaseUrl}/${directory}/pictures/${encodeURIComponent(titledDirectory)}/cover.webp`,
+    );
+    expect(entry?.bookUrl).toBe(
+      `${publicBaseUrl}/${directory}/pictures/${encodeURIComponent(titledDirectory)}/book.json`,
+    );
+  });
+
+  it("book.json 的 id 字符不合法时回落到目录名", () => {
+    for (const id of ["", "   ", "小船 3f8a", "pictures/x", "上/下", 42, null]) {
+      const entry = buildEntry({
+        bookPath: `pictures/${titledDirectory}`,
+        book: { ...book([{ text: "x" }]), id },
+        directory,
+        publicBaseUrl,
+        updatedAt: "2026-12-15T11:00:00.000Z",
+        sizeBytes: 10,
+        format: "images",
+      });
+      expect(entry?.id).toBe(titledDirectory);
+      expect(entry?.bookUrl).toBe(
+        `${publicBaseUrl}/${directory}/pictures/${encodeURIComponent(titledDirectory)}/book.json`,
+      );
+    }
   });
 
   it("title 为空时回退 bookId", () => {
@@ -226,7 +270,7 @@ describe("buildEntry", () => {
   it("透传 book.json 的 category（单值，去掉两侧空白）", () => {
     const entry = buildEntry({
       bookPath: "pictures/book-5",
-      book: { ...book([{ text: "x" }]), category: " 睡前故事 " },
+      book: { ...book([{ text: "x" }], "book-5"), category: " 睡前故事 " },
       directory,
       publicBaseUrl,
       updatedAt: "2026-12-15T11:00:00.000Z",
@@ -240,7 +284,7 @@ describe("buildEntry", () => {
     for (const category of [undefined, "", "   ", 42, null, { name: "x" }]) {
       const entry = buildEntry({
         bookPath: "book-6",
-        book: { ...book([{ text: "x" }]), category },
+        book: { ...book([{ text: "x" }], "book-6"), category },
         directory,
         publicBaseUrl,
         updatedAt: "2026-12-15T11:00:00.000Z",
@@ -284,6 +328,26 @@ describe("buildTextEntry", () => {
     });
     expect(entry).not.toHaveProperty("format");
     expect(entry).not.toHaveProperty("zipUrl");
+  });
+
+  it("文字版同样优先用 book.json 的 id，URL 指向中文目录", () => {
+    const entry = buildTextEntry({
+      bookPath: `text-books/${titledDirectory}`,
+      book: { id: fullBookId, title: "小船", pages },
+      directory,
+      publicBaseUrl,
+      updatedAt: "2026-12-15T11:00:00.000Z",
+      sizeBytes: 10,
+      coverName: "cover.webp",
+    });
+
+    expect(entry?.id).toBe(fullBookId);
+    expect(entry?.coverUrl).toBe(
+      `${publicBaseUrl}/${directory}/text-books/${encodeURIComponent(titledDirectory)}/cover.webp`,
+    );
+    expect(entry?.bookUrl).toBe(
+      `${publicBaseUrl}/${directory}/text-books/${encodeURIComponent(titledDirectory)}/book.json`,
+    );
   });
 
   it("封面缺失时省略 coverUrl", () => {

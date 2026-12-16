@@ -24,6 +24,7 @@ export type BookFormat = "zip" | "images";
 export type BookMode = "pictureBook" | "textOnly";
 
 export interface IndexEntry {
+  /** 优先取 book.json 的合法 id，缺失或不合法时回落到目录名。 */
   id: string;
   title: string;
   mode: BookMode;
@@ -166,6 +167,18 @@ function joinUrl(base: string, ...parts: string[]): string {
 }
 
 /**
+ * book.json 的 id 只接受字母、数字、下划线与连字符（UUID 也在此范围内）；
+ * 含中文、斜杠、空白等其它字符时视为不合法，由调用方回落到目录名。
+ */
+const BOOK_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function preferredBookId(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return BOOK_ID_PATTERN.test(trimmed) ? trimmed : fallback;
+}
+
+/**
  * 由 book.json 构建索引条目；缺少页面等结构性问题返回 null，由调用方跳过并记录日志。
  */
 export function buildEntry(input: BuildEntryInput): IndexEntry | null {
@@ -173,18 +186,19 @@ export function buildEntry(input: BuildEntryInput): IndexEntry | null {
   const pathSegments = bookPath
     .split("/")
     .filter((segment) => segment.length > 0);
-  const bookId = pathSegments[pathSegments.length - 1];
-  if (!bookId || !book || typeof book !== "object") return null;
+  const directoryId = pathSegments[pathSegments.length - 1];
+  if (!directoryId || !book || typeof book !== "object") return null;
 
   const pages = book.pages;
   if (!Array.isArray(pages) || pages.length === 0) return null;
 
   const dir = normalizeDirectory(directory);
   const urlPath = pathSegments.map((segment) => encodeURIComponent(segment));
+  const bookId = preferredBookId(book.id, directoryId);
   const title =
     typeof book.title === "string" && book.title.trim()
       ? book.title.trim()
-      : bookId;
+      : directoryId;
   const category = normalizeCategory(book.category);
   const updatedAt =
     typeof input.updatedAt === "string" && input.updatedAt
@@ -222,18 +236,19 @@ export function buildTextEntry(input: BuildTextEntryInput): IndexEntry | null {
   const pathSegments = bookPath
     .split("/")
     .filter((segment) => segment.length > 0);
-  const bookId = pathSegments[pathSegments.length - 1];
-  if (!bookId || !book || typeof book !== "object") return null;
+  const directoryId = pathSegments[pathSegments.length - 1];
+  if (!directoryId || !book || typeof book !== "object") return null;
 
   const pages = book.pages;
   if (!Array.isArray(pages) || pages.length === 0) return null;
 
   const dir = normalizeDirectory(directory);
   const urlPath = pathSegments.map((segment) => encodeURIComponent(segment));
+  const bookId = preferredBookId(book.id, directoryId);
   const title =
     typeof book.title === "string" && book.title.trim()
       ? book.title.trim()
-      : bookId;
+      : directoryId;
   const category = normalizeCategory(book.category);
   const updatedAt =
     typeof input.updatedAt === "string" && input.updatedAt
