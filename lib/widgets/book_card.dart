@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'book_image.dart';
@@ -8,7 +9,13 @@ class BookCard extends StatelessWidget {
   final String? coverPath; // assets 相对路径 / http URL / 本地绝对路径
   final int? estimatedMinutes; // 预计阅读时长（分钟），非空时在标题下方显示
   final String? categoryLabel; // 分类展示名，非空时在标题下方显示
-  final bool needsDownload; // 远端未下载，展示云下载角标
+  final bool needsDownload; // 远端未下载
+  final bool hasUpdate; // 本地版本落后于索引
+  final VoidCallback? onDownload;
+  final VoidCallback? onUpdate;
+
+  /// 当前书籍的下载进度；null 表示没有在下载
+  final ValueListenable<double?> downloadProgress;
   final VoidCallback onTap;
 
   const BookCard({
@@ -18,8 +25,13 @@ class BookCard extends StatelessWidget {
     this.estimatedMinutes,
     this.categoryLabel,
     this.needsDownload = false,
+    this.hasUpdate = false,
+    this.onDownload,
+    this.onUpdate,
+    required this.downloadProgress,
     required this.onTap,
-  });
+  })  : assert(!needsDownload || onDownload != null),
+        assert(!hasUpdate || onUpdate != null);
 
   @override
   Widget build(BuildContext context) {
@@ -36,23 +48,17 @@ class BookCard extends StatelessWidget {
                 fit: StackFit.expand,
                 children: [
                   _buildCover(),
-                  if (needsDownload)
-                    Positioned(
-                      top: 8,
-                      right: 8,
-                      child: Container(
-                        padding: const EdgeInsets.all(5),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.45),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: const Icon(
-                          Icons.cloud_download_outlined,
-                          size: 16,
-                          color: Colors.white,
-                        ),
-                      ),
+                  Positioned.fill(
+                    child: ValueListenableBuilder<double?>(
+                      valueListenable: downloadProgress,
+                      builder: (context, progress, _) {
+                        if (progress != null) {
+                          return _downloadingOverlay(progress);
+                        }
+                        return _cornerAction(context);
+                      },
                     ),
+                  ),
                 ],
               ),
             ),
@@ -79,6 +85,98 @@ class BookCard extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  /// 未下载 / 有更新共用的右上角胶囊，仅图标和文案不同
+  Widget _cornerAction(BuildContext context) {
+    if (!hasUpdate && !needsDownload) return const SizedBox.shrink();
+
+    final colors = Theme.of(context).colorScheme;
+    final isUpdate = hasUpdate;
+    final icon = isUpdate
+        ? Icons.system_update_alt
+        : Icons.cloud_download_outlined;
+    final label = isUpdate ? '更新' : '下载';
+    final onTap = isUpdate ? onUpdate : onDownload;
+    final tooltip = isUpdate ? '有新版本，点击更新' : '点击下载';
+
+    return Align(
+      alignment: Alignment.topRight,
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Tooltip(
+          message: tooltip,
+          child: Material(
+            color: colors.primary,
+            borderRadius: BorderRadius.circular(18),
+            elevation: 2,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: onTap,
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(icon, size: 20, color: colors.onPrimary),
+                    const SizedBox(width: 4),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: colors.onPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 下载中直接盖在封面上，不弹窗
+  Widget _downloadingOverlay(double progress) {
+    final value = progress <= 0 ? null : progress.clamp(0.0, 1.0).toDouble();
+    return AbsorbPointer(
+      child: ColoredBox(
+        color: Colors.black.withOpacity(0.45),
+        child: Center(
+          child: SizedBox(
+            width: 48,
+            height: 48,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: CircularProgressIndicator(
+                    value: value,
+                    strokeWidth: 3,
+                    backgroundColor: Colors.white24,
+                    valueColor:
+                        const AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                ),
+                Text(
+                  '${(progress * 100).clamp(0, 100).round()}%',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

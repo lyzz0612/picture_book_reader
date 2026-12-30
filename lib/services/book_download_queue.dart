@@ -7,119 +7,121 @@ import 'remote_book_service.dart';
 
 /// 书架下载队列
 ///
-/// - 进入书架后按顺序静默下载（一次一本），不打扰用户
-/// - 用户点击某本时把它插到队首，并抢占正在进行的静默下载
-/// - 正在进行的下载如果本身就是用户手动触发的，不会被打断
+/// - 每本书一个独立任务：手动点击立即开始，不抢占、不阻塞其它书
+/// - 静默预取（未下载的新书）最多同时 3 本；手动任务不受这个上限限制
+/// - 进度按书暴露给卡片；失败后任务移除，卡片图标可以再次点击重试
 class BookDownloadQueue {
   BookDownloadQueue._();
   static final BookDownloadQueue instance = BookDownloadQueue._();
 
-  final List<BookIndexEntry> _queue = [];
-  final Set<String> _queuedIds = {};
-  final Map<String, Completer<void>> _completers = {};
-  final Map<String, void Function(int, int)> _progress = {};
+  static const int _maxSilentConcurrent = 3;
 
-  bool _running = false;
-  String? _currentId;
-  bool _currentManual = false;
-  DownloadCancelToken? _token;
+  final Map<String, _DownloadTask> _tasks = {};
+  final Map<String, ValueNotifier<double?>> _progress = {};
+  int _active = 0;
 
   /// 每完成一本自增，书架据此刷新列表
   final ValueNotifier<int> version = ValueNotifier<int>(0);
 
-  bool isDownloading(String id) => _currentId == id;
-  bool isQueued(String id) => _queuedIds.contains(id);
+  /// 某本书的下载进度；null 表示当前没有在下载
+  ValueListenable<double?> progressOf(String id) => _notifierOf(id);
 
-  /// 把远端未下载或本地版本已过期的书排进静默队列
+  ValueNotifier<double?> _notifierOf(String id) =>
+      _progress.putIfAbsent(id, () => ValueNotifier<double?>(null));
+
+  /// 把远端未下载的新书排进静默队列
+  ///
+  /// 不处理 `needsUpdate`：更新由用户点卡片右上角的图标触发，
+  /// 避免后台把旧版本直接覆盖掉。
   void seed(Iterable<BookIndexEntry> entries) {
     var added = false;
     for (final entry in entries) {
-      if (entry.origin != BookOrigin.remote && !entry.needsUpdate) continue;
-      if (entry.id == _currentId || _queuedIds.contains(entry.id)) continue;
-      _queue.add(entry);
-      _queuedIds.add(entry.id);
+      if (entry.origin != BookOrigin.remote) continue;
+      if (_tasks.containsKey(entry.id)) continue;
+      _tasks[entry.id] = _DownloadTask(entry);
       added = true;
     }
-    if (added) unawaited(_pump());
+    if (added) _pump();
   }
 
-  /// 用户点击：插到队首并抢占静默下载，返回该书的下载结果
-  Future<void> downloadNow(
-    BookIndexEntry entry, {
-    void Function(int received, int total)? onProgress,
-  }) {
-    if (onProgress != null) {
-      _progress[entry.id] = onProgress;
+  /// 用户点击：立即开始（不受静默并发上限限制），返回该书的下载结果
+  Future<void> downloadNow(BookIndexEntry entry) {
+    final existing = _tasks[entry.id];
+    if (existing != null) {
+      existing.manual = true;
+      if (!existing.started) _pump();
+      return existing.completer.future;
     }
-    if (_currentId == entry.id) {
-      return _completerOf(entry.id).future;
-    }
-    if (!_currentManual) {
-      _token?.cancel();
-    }
-    _queue.removeWhere((e) => e.id == entry.id);
-    _queue.insert(0, entry);
-    _queuedIds.add(entry.id);
-    unawaited(_pump());
-    return _completerOf(entry.id).future;
+    final task = _DownloadTask(entry)..manual = true;
+    _tasks[entry.id] = task;
+    _pump();
+    return task.completer.future;
   }
 
-  Completer<void> _completerOf(String id) =>
-      _completers.putIfAbsent(id, () => Completer<void>());
+  void _pump() {
+    final pending = _tasks.values.where((task) => !task.started).toList();
+    for (final task in pending.where((task) => task.manual)) {
+      _start(task);
+    }
+    for (final task in pending.where((task) => !task.manual)) {
+      if (_active >= _maxSilentConcurrent) break;
+      _start(task);
+    }
+  }
 
-  Future<void> _pump() async {
-    if (_running) return;
-    _running = true;
-    try {
-      while (_queue.isNotEmpty) {
-        final entry = _queue.removeAt(0);
-        _queuedIds.remove(entry.id);
-        final isManual = _completers.containsKey(entry.id);
-        _currentId = entry.id;
-        _currentManual = isManual;
-        final token = DownloadCancelToken();
-        _token = token;
-        try {
-          // 版本一致时 ensureCurrent 直接返回，不重复下载
-          await RemoteBookService.instance.ensureCurrent(
-            entry,
-            cancelToken: token,
-            onProgress: (received, total) {
-              _progress[entry.id]?.call(received, total);
-            },
-          );
-          version.value++;
-          _complete(entry.id);
-        } on DownloadCancelledException {
-          // 被用户操作抢占，稍后重排到队尾
-          _queue.add(entry);
-          _queuedIds.add(entry.id);
-        } catch (err) {
-          debugPrint('[Books] 下载失败 ${entry.id}: $err');
-          _completeError(entry.id, err);
-        } finally {
-          _currentId = null;
-          _currentManual = false;
-          _token = null;
-          _progress.remove(entry.id);
-        }
+  void _start(_DownloadTask task) {
+    task.started = true;
+    _active++;
+    final notifier = _notifierOf(task.entry.id);
+    notifier.value = 0;
+    final token = DownloadCancelToken();
+
+    unawaited(() async {
+      try {
+        await RemoteBookService.instance.ensureCurrent(
+          task.entry,
+          cancelToken: token,
+          onProgress: (received, total) {
+            if (total > 0) {
+              notifier.value = (received / total).clamp(0.0, 1.0).toDouble();
+            }
+          },
+        );
+        _finish(task);
+        version.value++;
+      } catch (err, stack) {
+        _finish(task, err, stack);
       }
-    } finally {
-      _running = false;
-    }
+    }());
   }
 
-  void _complete(String id) {
-    final completer = _completers.remove(id);
-    if (completer != null && !completer.isCompleted) {
-      completer.complete();
-    }
-  }
+  void _finish(_DownloadTask task, [Object? error, StackTrace? stack]) {
+    _tasks.remove(task.entry.id);
+    _active = _active > 0 ? _active - 1 : 0;
+    _notifierOf(task.entry.id).value = null;
 
-  void _completeError(String id, Object error) {
-    final completer = _completers.remove(id);
-    if (completer != null && !completer.isCompleted) {
-      completer.completeError(error);
+    if (error == null) {
+      if (!task.completer.isCompleted) task.completer.complete();
+    } else {
+      debugPrint('[Books] 下载失败 ${task.entry.id}: $error');
+      if (task.manual) {
+        if (!task.completer.isCompleted) {
+          task.completer.completeError(error, stack);
+        }
+      } else if (!task.completer.isCompleted) {
+        // 静默预取没有等待方，正常结束避免产生未处理异常
+        task.completer.complete();
+      }
     }
+    _pump();
   }
+}
+
+class _DownloadTask {
+  _DownloadTask(this.entry);
+
+  final BookIndexEntry entry;
+  bool manual = false;
+  bool started = false;
+  final Completer<void> completer = Completer<void>();
 }

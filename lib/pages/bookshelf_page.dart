@@ -146,8 +146,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
                       coverPath: e.coverPath.isEmpty ? null : e.coverPath,
                       estimatedMinutes: e.estimatedMinutes,
                       categoryLabel: categoryDisplayName(e.category),
-                      needsDownload:
-                          e.origin == BookOrigin.remote || e.needsUpdate,
+                      needsDownload: e.origin == BookOrigin.remote,
+                      hasUpdate: e.needsUpdate,
+                      onDownload: () => _startDownload(e),
+                      onUpdate: () => _startDownload(e),
+                      downloadProgress:
+                          BookDownloadQueue.instance.progressOf(e.id),
                       onTap: () => _openBook(e),
                     );
                   },
@@ -222,10 +226,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
   }
 
   Future<void> _openBook(BookIndexEntry e) async {
-    if (e.origin == BookOrigin.remote || e.needsUpdate) {
-      await _downloadBook(e);
+    // 远端书还没下载：点卡片只开始静默下载，不打开、不弹窗
+    if (e.origin == BookOrigin.remote) {
+      unawaited(_startDownload(e));
       return;
     }
+    // 本地书（包括有新版本的旧书）直接打开；更新交给右上角图标
     try {
       final book = await BookService.instance.loadBook(e);
       if (!mounted) return;
@@ -240,68 +246,18 @@ class _BookshelfPageState extends State<BookshelfPage> {
     }
   }
 
-  /// 按需下载远端书，完成后刷新书架并打开
-  Future<void> _downloadBook(BookIndexEntry entry) async {
-    final progress = ValueNotifier<double>(0);
-    var dialogOpen = true;
-    unawaited(showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          title: Text('正在下载《${entry.title}》'),
-          content: ValueListenableBuilder<double>(
-            valueListenable: progress,
-            builder: (_, value, __) => Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                LinearProgressIndicator(value: value <= 0 ? null : value),
-                const SizedBox(height: 12),
-                Text(value <= 0
-                    ? '准备中…'
-                    : '${(value * 100).toStringAsFixed(0)}%'),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ));
-
+  /// 静默下载/更新一本书；进度由卡片自己监听，完成后不自动打开
+  Future<void> _startDownload(BookIndexEntry entry) async {
     try {
-      await BookDownloadQueue.instance.downloadNow(
-        entry,
-        onProgress: (received, total) {
-          if (total > 0) {
-            progress.value = (received / total).clamp(0.0, 1.0).toDouble();
-          }
-        },
-      );
-      if (dialogOpen && mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogOpen = false;
-      }
-      await _load(refreshRemote: false);
-      BookIndexEntry? downloaded;
-      for (final e in _entries ?? const <BookIndexEntry>[]) {
-        if (e.id == entry.id && e.origin == BookOrigin.local) {
-          downloaded = e;
-          break;
-        }
-      }
-      if (downloaded != null) {
-        await _openBook(downloaded);
-      }
-    } catch (err) {
-      if (dialogOpen && mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
-        dialogOpen = false;
-      }
+      await BookDownloadQueue.instance.downloadNow(entry);
+    } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('下载失败: $err')));
-    } finally {
-      progress.dispose();
+      // 失败可能已经把本地目录清掉，刷新一次让卡片回到可重试的状态
+      await _load(refreshRemote: false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('《${entry.title}》下载失败，点击图标重试')),
+      );
     }
   }
 }
